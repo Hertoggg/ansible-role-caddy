@@ -46,6 +46,7 @@
     owner: root
     group: root
     mode: "0644"
+  register: caddy_apt_repository
   when: caddy_install_method == 'apt'
   register: caddy_apt_repository
 
@@ -56,6 +57,8 @@
     - caddy_install_method == 'apt'
     - caddy_apt_package_version | length > 0
 
+# The prerequisites may have just refreshed the cache before this source was
+# added. Fetch its index immediately instead of installing Debian's package.
 - name: Install Caddy from apt
   ansible.builtin.apt:
     name: "caddy{{ '=' ~ caddy_apt_package_version if caddy_apt_package_version | length > 0 else '' }}"
@@ -318,4 +321,6 @@
     owner: root
     group: "{{ caddy_group }}"
     mode: "0640"
+  diff: false
+  no_log: true
   notify: Restart caddy
