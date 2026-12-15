@@ -57,7 +57,7 @@ ones:
 | `caddy_go_arch_map` | amd64/arm64 | `ansible_facts.architecture` → Go release architecture |
 | `caddy_xcaddy_version` | `latest` | xcaddy version used as the build tool |
 | `caddy_build_dir` | `/usr/local/src/caddy` | Staging binary + `build.stamp` for the rebuild decision |
-| `caddy_build_workspace` | `<caddy_build_dir>/workspace` | Disposable Go caches and build files; removed after every build attempt |
+| `caddy_build_workspace` | `<caddy_build_dir>/workspace` | Disposable Go caches and build files; removed after every build attempt. Both paths must be absolute without `.` or `..`, resolve to themselves on the host (no symlinks), and the workspace must lie inside the build directory |
 | `caddy_xcaddy_env` | `{}` | Extra env for the `xcaddy` build (e.g. `GOPRIVATE` for private modules) |
 | `caddy_caddyfile_template` | `Caddyfile.j2` | Template to render. `""` skips deployment (caller manages the Caddyfile) |
 | `caddy_sites` | `[]` | List of reverse-proxy sites (see below) |

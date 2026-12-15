@@ -36,6 +36,94 @@
         - /etc/caddy/Caddyfile
       register: caddy_prepare_before
 
+    - name: Create a directory a misplaced workspace would delete
+      ansible.builtin.file:
+        path: /usr/local/src/caddy-sentinel
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Put a file in that directory
+      ansible.builtin.copy:
+        dest: /usr/local/src/caddy-sentinel/keep
+        content: keep
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Run the role with a workspace that climbs out of the build directory
+      block:
+        - name: Include the role with a dot-dot workspace
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../.."  # noqa: role-name[path]
+          vars:
+            caddy_install_method: xcaddy
+            caddy_extra_modules:
+              - github.com/pberkel/caddy-storage-redis@v1.8.1
+            caddy_build_workspace: /usr/local/src/caddy/../caddy-sentinel
+
+        - name: Fail when the dot-dot workspace was accepted
+          ansible.builtin.fail:
+            msg: The role accepted a workspace outside its build directory.
+      rescue:
+        - name: Verify preflight refused the dot-dot workspace
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name == 'Verify the disposable build workspace is safely scoped'
+
+    - name: Create the build directory
+      ansible.builtin.file:
+        path: /usr/local/src/caddy
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Point a workspace symlink at that directory
+      ansible.builtin.file:
+        path: /usr/local/src/caddy/linked-workspace
+        src: /usr/local/src/caddy-sentinel
+        state: link
+        force: true
+
+    - name: Run the role with a workspace that is a symlink
+      block:
+        - name: Include the role with a symlinked workspace
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../.."  # noqa: role-name[path]
+          vars:
+            caddy_install_method: xcaddy
+            caddy_extra_modules:
+              - github.com/pberkel/caddy-storage-redis@v1.8.1
+            caddy_build_workspace: /usr/local/src/caddy/linked-workspace
+
+        - name: Fail when the symlinked workspace was accepted
+          ansible.builtin.fail:
+            msg: The role accepted a workspace that is a symlink.
+      rescue:
+        - name: Verify the host check refused the symlinked workspace
+          ansible.builtin.assert:
+            that:
+              - >-
+                ansible_failed_result.msg
+                is search('^Verify the workspace resolves inside the build directory without symlinks failed\.$')
+      always:
+        - name: Remove the workspace symlink
+          ansible.builtin.file:
+            path: /usr/local/src/caddy/linked-workspace
+            state: absent
+
+    - name: Read the directory a misplaced workspace would delete
+      ansible.builtin.stat:
+        path: /usr/local/src/caddy-sentinel/keep
+      register: caddy_prepare_sentinel
+
+    - name: Verify neither workspace removed anything
+      ansible.builtin.assert:
+        that:
+          - caddy_prepare_sentinel.stat.exists
+
     - name: Run the role with a module that cannot be built
       block:
         - name: Include the role with an unbuildable module

@@ -132,6 +132,32 @@
 - name: Set up the xcaddy build
   when: caddy_install_method == 'xcaddy'
   block:
+    - name: Resolve the build directory and workspace on the host
+      ansible.builtin.command:
+        argv:
+          - realpath
+          - --canonicalize-missing
+          - --
+          - "{{ caddy_build_dir }}"
+          - "{{ caddy_build_workspace }}"
+      register: caddy_build_realpaths
+      changed_when: false
+      check_mode: false
+
+    - name: Verify the workspace resolves inside the build directory without symlinks
+      ansible.builtin.assert:
+        that:
+          - caddy_build_realpaths.stdout_lines | length == 2
+          - caddy_build_realpaths.stdout_lines[0] == caddy_build_dir.rstrip('/')
+          - caddy_build_realpaths.stdout_lines[1] == caddy_build_workspace.rstrip('/')
+          - caddy_build_realpaths.stdout_lines[1].startswith(caddy_build_realpaths.stdout_lines[0] ~ '/')
+        fail_msg: >-
+          caddy_build_dir resolves to {{ caddy_build_realpaths.stdout_lines[0] | default('nothing') }} and
+          caddy_build_workspace to {{ caddy_build_realpaths.stdout_lines[1] | default('nothing') }} on the host.
+          Both must be their own resolved path, without symlinks, and the workspace must lie inside the
+          build directory, because the workspace is removed recursively.
+        quiet: true
+
     - name: Ensure the build directory exists
       ansible.builtin.file:
         path: "{{ caddy_build_dir }}"
@@ -396,32 +422,29 @@
           changed_when: false
           when: caddy_systemd_env | length > 0
 
-        - name: Validate the configuration with the built binary
+        - name: Stage the configuration for validation
           ansible.builtin.template:
             src: "{{ caddy_caddyfile_template }}"
             dest: "{{ caddy_build_dir }}/Caddyfile-staging"
             owner: root
             group: root
             mode: "0600"
-            validate: >-
-              {{ (caddy_build_dir ~ '/caddy-staging') | quote }} validate --config %s --adapter caddyfile
-              {{ ' --envfile ' ~ (caddy_build_dir ~ '/caddy-staging.env') | quote if caddy_systemd_env else '' }}
           diff: false
           no_log: "{{ caddy_no_log }}"
           changed_when: false
           when: caddy_caddyfile_template | length > 0
 
-        - name: Validate the existing configuration with the built binary
+        - name: Validate the configuration with the built binary
           ansible.builtin.command:
             argv: >-
-              {{ [caddy_build_dir ~ '/caddy-staging', 'validate', '--config', caddy_caddyfile,
+              {{ [caddy_build_dir ~ '/caddy-staging', 'validate', '--config',
+                  caddy_build_dir ~ '/Caddyfile-staging'
+                  if caddy_caddyfile_template | length > 0 else caddy_caddyfile,
                   '--adapter', 'caddyfile']
                  + (['--envfile', caddy_build_dir ~ '/caddy-staging.env'] if caddy_systemd_env else []) }}
           no_log: "{{ caddy_no_log }}"
           changed_when: false
-          when:
-            - caddy_caddyfile_template | length == 0
-            - caddy_current_caddyfile.stat.exists
+          when: caddy_caddyfile_template | length > 0 or caddy_current_caddyfile.stat.exists
 
         - name: Read the unit file of the current Caddy
           ansible.builtin.command:
