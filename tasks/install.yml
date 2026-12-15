@@ -132,6 +132,32 @@
 - name: Set up the xcaddy build
   when: caddy_install_method == 'xcaddy'
   block:
+    - name: Resolve the build directory and workspace on the host
+      ansible.builtin.command:
+        argv:
+          - realpath
+          - --canonicalize-missing
+          - --
+          - "{{ caddy_build_dir }}"
+          - "{{ caddy_build_workspace }}"
+      register: caddy_build_realpaths
+      changed_when: false
+      check_mode: false
+
+    - name: Verify the workspace resolves inside the build directory without symlinks
+      ansible.builtin.assert:
+        that:
+          - caddy_build_realpaths.stdout_lines | length == 2
+          - caddy_build_realpaths.stdout_lines[0] == caddy_build_dir.rstrip('/')
+          - caddy_build_realpaths.stdout_lines[1] == caddy_build_workspace.rstrip('/')
+          - caddy_build_realpaths.stdout_lines[1].startswith(caddy_build_realpaths.stdout_lines[0] ~ '/')
+        fail_msg: >-
+          caddy_build_dir resolves to {{ caddy_build_realpaths.stdout_lines[0] | default('nothing') }} and
+          caddy_build_workspace to {{ caddy_build_realpaths.stdout_lines[1] | default('nothing') }} on the host.
+          Both must be their own resolved path, without symlinks, and the workspace must lie inside the
+          build directory, because the workspace is removed recursively.
+        quiet: true
+
     - name: Ensure the build directory exists
       ansible.builtin.file:
         path: "{{ caddy_build_dir }}"
@@ -155,10 +181,21 @@
         caddy_build_path: >-
           /usr/local/go/bin:{{ ansible_env.PATH | default('/usr/bin:/bin', true) }}
 
+    # TMPDIR is deliberately absent here and exported inside the build scripts
+    # instead. A task-level environment also applies to the AnsiballZ wrapper,
+    # which unpacks its payload under TMPDIR — so pointing it into the
+    # workspace made the scripts' cleanup delete the running module out from
+    # under itself, and every result came back as "No start of json char
+    # found" with the real build error gone.
     - name: Compose the build environment
       ansible.builtin.set_fact:
         caddy_build_env: >-
-          {{ {'HOME': '/root', 'GOPATH': '/root/go', 'PATH': caddy_build_path}
+          {{ {'HOME': '/root',
+              'GOPATH': caddy_build_workspace ~ '/go',
+              'GOMODCACHE': caddy_build_workspace ~ '/go/pkg/mod',
+              'GOCACHE': caddy_build_workspace ~ '/go-build',
+              'GOTOOLCHAIN': 'local',
+              'PATH': caddy_build_path}
              | combine(caddy_xcaddy_env) }}
 
     - name: Check for an installed Caddy binary
@@ -175,10 +212,29 @@
       register: caddy_installed_stamp
       failed_when: false
 
+    - name: Read the state of a packaged Caddy
+      ansible.builtin.command:
+        argv:
+          - dpkg-query
+          - --show
+          - --showformat=${db:Status-Status}
+          - caddy
+      register: caddy_package_status
+      changed_when: false
+      failed_when: caddy_package_status.rc not in [0, 1]
+      check_mode: false
+
+    - name: Note whether packaged Caddy is installed
+      ansible.builtin.set_fact:
+        caddy_package_installed: >-
+          {{ caddy_package_status.rc == 0
+             and caddy_package_status.stdout | trim not in ['', 'not-installed', 'config-files'] }}
+
     - name: Decide whether Caddy must be rebuilt
       ansible.builtin.set_fact:
         caddy_build_required: >-
           {{ not caddy_binary.stat.exists
+             or caddy_package_installed | bool
              or caddy_installed_stamp.content is not defined
              or (caddy_installed_stamp.content | b64decode | trim)
                 != (caddy_build_signature | trim) }}
@@ -191,9 +247,24 @@
              else 'Caddy already built from ' ~ (caddy_build_signature | trim)
                   ~ ', skipping build' }}
 
-    - name: Install the Go toolchain
-      when: caddy_build_required | bool
+    - name: Build and install the requested Caddy binary
+      when:
+        - caddy_build_required | bool
+        - not ansible_check_mode
       block:
+        - name: Remove workspace left by an interrupted build
+          ansible.builtin.file:
+            path: "{{ caddy_build_workspace }}"
+            state: absent
+
+        - name: Create the temporary build directory
+          ansible.builtin.file:
+            path: "{{ caddy_build_workspace }}/tmp"
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
+
         # `creates:` used to guard the extraction, which meant a bumped
         # caddy_go_version was downloaded and then never unpacked on any host
         # that already had a toolchain. Compare the installed version instead.
@@ -216,7 +287,7 @@
             url: >-
               https://go.dev/dl/go{{ caddy_go_version }}.linux-{{
               caddy_go_arch_map[ansible_facts.architecture] }}.tar.gz
-            dest: "{{ caddy_build_dir }}/go{{ caddy_go_version }}.tar.gz"
+            dest: "{{ caddy_build_workspace }}/go{{ caddy_go_version }}.tar.gz"
             checksum: "{{ caddy_go_checksum | default(omit, true) }}"
             owner: root
             group: root
@@ -226,19 +297,11 @@
 
         - name: Extract Go
           ansible.builtin.unarchive:
-            src: "{{ caddy_build_dir }}/go{{ caddy_go_version }}.tar.gz"
+            src: "{{ caddy_build_workspace }}/go{{ caddy_go_version }}.tar.gz"
             dest: /usr/local
             remote_src: true
             creates: /usr/local/go/bin/go
 
-        - name: Remove the Go tarball
-          ansible.builtin.file:
-            path: "{{ caddy_build_dir }}/go{{ caddy_go_version }}.tar.gz"
-            state: absent
-
-    - name: Build and install Caddy
-      when: caddy_build_required | bool
-      block:
         - name: Install xcaddy build prerequisites
           ansible.builtin.apt:
             name:
@@ -249,14 +312,25 @@
             cache_valid_time: "{{ caddy_apt_cache_valid_time }}"
             lock_timeout: "{{ caddy_apt_lock_timeout }}"
 
+        # Cleanup runs in the same shell on failure. This still works when a
+        # full filesystem prevents Ansible from uploading its next module.
         - name: Install xcaddy
-          ansible.builtin.command: >-
-            /usr/local/go/bin/go install
-            github.com/caddyserver/xcaddy/cmd/xcaddy@{{ caddy_xcaddy_version }}
-          environment:
-            HOME: /root
-            GOPATH: /root/go
-            PATH: "{{ caddy_build_path }}"
+          ansible.builtin.shell:
+            cmd: |
+              set -eu
+              export TMPDIR={{ (caddy_build_workspace ~ '/tmp') | quote }}
+              cleanup_on_failure() {
+                rc=$?
+                if [ "$rc" -ne 0 ]; then
+                  rm -rf -- {{ caddy_build_workspace | quote }} || true
+                fi
+                exit "$rc"
+              }
+              trap cleanup_on_failure EXIT
+              /usr/local/go/bin/go install \
+                github.com/caddyserver/xcaddy/cmd/xcaddy@{{ caddy_xcaddy_version | quote }}
+            executable: /bin/sh
+          environment: "{{ caddy_build_env }}"
           changed_when: true
 
         # Builds to a staging path, then installs via checksum-aware copy: the
@@ -265,13 +339,206 @@
         # itself touches nothing outside the build directory, hence
         # changed_when: false — the copy below reports the real change.
         - name: Build Caddy with extra modules
-          ansible.builtin.command:
-            cmd: >-
-              /root/go/bin/xcaddy build {{ caddy_version }}
-              {{ caddy_extra_modules | map('regex_replace', '^(.+)$', '--with \1') | join(' ') }}
-              --output {{ caddy_build_dir }}/caddy-staging
+          ansible.builtin.shell:
+            cmd: |
+              set -eu
+              export TMPDIR={{ (caddy_build_workspace ~ '/tmp') | quote }}
+              cleanup() {
+                rc=$?
+                rm -rf -- {{ caddy_build_workspace | quote }} || true
+                exit "$rc"
+              }
+              trap cleanup EXIT
+              {{ (caddy_build_workspace ~ '/go/bin/xcaddy') | quote }} build {{ caddy_version | quote }} \
+              {% for module in caddy_extra_modules %}
+                --with {{ module | quote }} \
+              {% endfor %}
+                --output {{ (caddy_build_dir ~ '/caddy-staging') | quote }}
+            executable: /bin/sh
           environment: "{{ caddy_build_env }}"
           changed_when: false
+
+        - name: Read the version of the built binary
+          ansible.builtin.command:
+            argv:
+              - "{{ caddy_build_dir }}/caddy-staging"
+              - version
+          register: caddy_staged_version
+          changed_when: false
+
+        - name: Read the build information of the built binary
+          ansible.builtin.command:
+            argv:
+              - "{{ caddy_build_dir }}/caddy-staging"
+              - build-info
+          register: caddy_staged_build_info
+          changed_when: false
+
+        - name: Read the modules of the built binary
+          ansible.builtin.command:
+            argv:
+              - "{{ caddy_build_dir }}/caddy-staging"
+              - list-modules
+              - --packages
+          register: caddy_staged_modules
+          changed_when: false
+
+        - name: Verify the built binary before replacing the installed one
+          ansible.builtin.assert:
+            that:
+              - caddy_version | default('', true) in ['', 'latest']
+                or caddy_staged_version.stdout is search('^' ~ (caddy_version | regex_escape) ~ '(\s|$)')
+              - caddy_staged_missing_modules | length == 0
+            fail_msg: >-
+              The built binary reports {{ caddy_staged_version.stdout | trim }} and lacks
+              {{ caddy_staged_missing_modules | join(', ') or 'no module' }};
+              the installed Caddy was left in place.
+            quiet: true
+          vars:
+            caddy_staged_module_paths: >-
+              {{ caddy_extra_modules | map('regex_replace', '[@=].*$', '') | map('trim') | list }}
+            caddy_staged_known_paths: >-
+              {{ caddy_staged_build_info.stdout | regex_findall('^dep\s+(\S+)', multiline=True)
+                 + caddy_staged_modules.stdout | regex_findall('^\S+\s+(\S+)\s*$', multiline=True) }}
+            caddy_staged_missing_modules: >-
+              {{ caddy_staged_module_paths | reject('in', caddy_staged_known_paths) | list }}
+
+        - name: Read the current Caddyfile
+          ansible.builtin.stat:
+            path: "{{ caddy_caddyfile }}"
+            get_checksum: false
+            get_mime: false
+          register: caddy_current_caddyfile
+
+        - name: Stage the service environment for validation
+          ansible.builtin.template:
+            src: systemd/env.j2
+            dest: "{{ caddy_build_dir }}/caddy-staging.env"
+            owner: root
+            group: root
+            mode: "0600"
+          diff: false
+          no_log: "{{ caddy_no_log }}"
+          changed_when: false
+          when: caddy_systemd_env | length > 0
+
+        - name: Stage the configuration for validation
+          ansible.builtin.template:
+            src: "{{ caddy_caddyfile_template }}"
+            dest: "{{ caddy_build_dir }}/Caddyfile-staging"
+            owner: root
+            group: root
+            mode: "0600"
+          diff: false
+          no_log: "{{ caddy_no_log }}"
+          changed_when: false
+          when: caddy_caddyfile_template | length > 0
+
+        - name: Validate the configuration with the built binary
+          ansible.builtin.command:
+            argv: >-
+              {{ [caddy_build_dir ~ '/caddy-staging', 'validate', '--config',
+                  caddy_build_dir ~ '/Caddyfile-staging'
+                  if caddy_caddyfile_template | length > 0 else caddy_caddyfile,
+                  '--adapter', 'caddyfile']
+                 + (['--envfile', caddy_build_dir ~ '/caddy-staging.env'] if caddy_systemd_env else []) }}
+          no_log: "{{ caddy_no_log }}"
+          changed_when: false
+          when: caddy_caddyfile_template | length > 0 or caddy_current_caddyfile.stat.exists
+
+        - name: Read the unit file of the current Caddy
+          ansible.builtin.command:
+            argv:
+              - systemctl
+              - show
+              - --property=FragmentPath
+              - --value
+              - caddy.service
+          register: caddy_current_unit_path
+          changed_when: false
+
+        - name: Read the state of the current Caddy
+          ansible.builtin.command:
+            argv:
+              - systemctl
+              - show
+              - --property=ActiveState
+              - --value
+              - caddy.service
+          register: caddy_current_unit_state
+          changed_when: false
+
+        - name: Describe what a rollback restores
+          ansible.builtin.set_fact:
+            caddy_rollback_dir: "{{ caddy_build_dir }}/rollback"
+            caddy_rollback_start: "{{ caddy_current_unit_state.stdout | trim == 'active' }}"
+            caddy_rollback_files:
+              - name: caddy
+                path: /usr/bin/caddy
+                source: /usr/bin/caddy
+              - name: caddy.service
+                path: /etc/systemd/system/caddy.service
+                source: "{{ caddy_current_unit_path.stdout | trim or '/etc/systemd/system/caddy.service' }}"
+              - name: override.conf
+                path: /etc/systemd/system/caddy.service.d/override.conf
+                source: /etc/systemd/system/caddy.service.d/override.conf
+              - name: Caddyfile
+                path: "{{ caddy_caddyfile }}"
+                source: "{{ caddy_caddyfile }}"
+              - name: caddy.env
+                path: "{{ caddy_systemd_env_file }}"
+                source: "{{ caddy_systemd_env_file }}"
+
+        - name: Remove an earlier rollback copy
+          ansible.builtin.file:
+            path: "{{ caddy_rollback_dir }}"
+            state: absent
+
+        - name: Create the rollback directory
+          ansible.builtin.file:
+            path: "{{ caddy_rollback_dir }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
+
+        - name: Read the files a rollback restores
+          ansible.builtin.stat:
+            path: "{{ item.source }}"
+            follow: true
+            get_checksum: false
+            get_mime: false
+          loop: "{{ caddy_rollback_files }}"
+          loop_control:
+            label: "{{ item.name }}"
+          register: caddy_rollback_sources
+
+        - name: Keep a copy of the files a rollback restores
+          ansible.builtin.copy:
+            src: "{{ item.item.source }}"
+            dest: "{{ caddy_rollback_dir }}/{{ item.item.name }}"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0600"
+          loop: >-
+            {{ caddy_rollback_sources.results
+               | selectattr('stat.isreg', 'defined') | selectattr('stat.isreg') | list }}
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        - name: Arm the rollback
+          ansible.builtin.set_fact:
+            caddy_binary_swapped: true
+
+        - name: Remove packaged Caddy, keeping its configuration files
+          ansible.builtin.command:
+            argv:
+              - dpkg
+              - --remove
+              - caddy
+          changed_when: true
+          when: caddy_package_installed | bool
 
         - name: Install built Caddy binary
           ansible.builtin.copy:
@@ -292,6 +559,25 @@
             owner: root
             group: root
             mode: "0644"
+
+      always:
+        - name: Remove temporary xcaddy build workspace
+          ansible.builtin.file:
+            path: "{{ caddy_build_workspace }}"
+            state: absent
+
+        - name: Remove staged Caddy binary
+          ansible.builtin.file:
+            path: "{{ caddy_build_dir }}/caddy-staging"
+            state: absent
+
+        - name: Remove the staged configuration and environment
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - "{{ caddy_build_dir }}/Caddyfile-staging"
+            - "{{ caddy_build_dir }}/caddy-staging.env"
 
     - name: Ensure caddy group exists (xcaddy does not create it)
       ansible.builtin.group:

@@ -20,7 +20,9 @@ Two install paths:
   leave it on the older one indefinitely.
 - **`xcaddy`** — builds a custom binary when you need third-party modules
   (e.g. DNS providers for ACME-DNS, `cache-handler`, geoip). Opt in with
-  `caddy_install_method: xcaddy` + `caddy_extra_modules`.
+  `caddy_install_method: xcaddy` + `caddy_extra_modules`. This path removes an
+  existing Caddy package once the custom binary has been built and checked, so
+  a later package upgrade cannot overwrite it and remove its compiled-in modules.
 
 ## Requirements
 
@@ -55,6 +57,7 @@ ones:
 | `caddy_go_arch_map` | amd64/arm64 | `ansible_facts.architecture` → Go release architecture |
 | `caddy_xcaddy_version` | `latest` | xcaddy version used as the build tool |
 | `caddy_build_dir` | `/usr/local/src/caddy` | Staging binary + `build.stamp` for the rebuild decision |
+| `caddy_build_workspace` | `<caddy_build_dir>/workspace` | Disposable Go caches and build files; removed after every build attempt. Both paths must be absolute without `.` or `..`, resolve to themselves on the host (no symlinks), and the workspace must lie inside the build directory |
 | `caddy_xcaddy_env` | `{}` | Extra env for the `xcaddy` build (e.g. `GOPRIVATE` for private modules) |
 | `caddy_caddyfile_template` | `Caddyfile.j2` | Template to render. `""` skips deployment (caller manages the Caddyfile) |
 | `caddy_sites` | `[]` | List of reverse-proxy sites (see below) |
@@ -253,6 +256,27 @@ and restart the service to install it.
 
 Bumping `caddy_go_version` replaces an installed toolchain rather than being
 ignored, so the pin is real on hosts that already have Go.
+
+An installed Caddy package counts as a reason to build, whatever the stamp says:
+it is how a host migrating from the `apt` path arrives, and it is also how a
+custom binary gets replaced by stock Caddy after an `apt upgrade` or
+`dist-upgrade`. The package stays until the new binary has been built, reports the pinned
+`caddy_version`, names every module in `caddy_extra_modules` exactly in its
+build information or module list, and accepts the configuration with
+`caddy validate`, reading the same environment file the service will get. A build or a check that fails leaves the package, its binary
+and the running service as they were.
+
+Before the swap the role copies the current binary, the unit it runs from, the
+`caddy.service` drop-in, the environment file and the Caddyfile into
+`{{ caddy_build_dir }}/rollback` (root only).
+It then removes the package with `dpkg --remove`, which keeps configuration
+files, and copies the built binary into place. Any failure from there until the
+service has started restores those files, removes what did not exist before,
+drops the build stamp so the next run builds again, and starts Caddy if it was
+running; the run still fails. Removing the package stops Caddy, so a migration
+has a short outage until the role starts the service again after rendering its
+configuration. A restart notified by the swap runs as a handler after the role
+and is not covered by the rollback.
 
 ## Secrets and file modes
 

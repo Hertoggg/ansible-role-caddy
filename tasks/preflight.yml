@@ -33,6 +33,22 @@
       '{{ ansible_facts.architecture }}'. Extend caddy_go_arch_map.
   when: caddy_install_method == 'xcaddy'
 
+- name: Verify the disposable build workspace is safely scoped
+  ansible.builtin.assert:
+    that:
+      - caddy_build_dir.startswith('/')
+      - caddy_build_workspace.startswith('/')
+      - caddy_build_dir.split('/') | select('in', ['.', '..']) | list | length == 0
+      - caddy_build_workspace.split('/') | select('in', ['.', '..']) | list | length == 0
+      - caddy_build_dir.rstrip('/') | length > 0
+      - caddy_build_workspace.rstrip('/') != caddy_build_dir.rstrip('/')
+      - caddy_build_workspace.startswith(caddy_build_dir.rstrip('/') ~ '/')
+    fail_msg: >-
+      caddy_build_dir and caddy_build_workspace must be absolute paths without
+      '.' or '..' segments, and the workspace must be a child of the build
+      directory, because it is recursively removed after every build attempt.
+  when: caddy_install_method == 'xcaddy'
+
 # Both readers of the environment file have a limit the role cannot quote its
 # way around. Caddy's --envfile parser cuts a value at the first '#' whether or
 # not it is quoted, and single quotes — the one form systemd and Caddy read

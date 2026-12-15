@@ -51,6 +51,11 @@ caddy_xcaddy_version: latest
 # version, the build is not re-run.
 caddy_build_dir: /usr/local/src/caddy
 
+# Disposable workspace for GOPATH, module/build caches and xcaddy's temporary
+# build environment. It is removed after every build attempt, including failed
+# builds, so repeated upgrades cannot fill the host with stale Go artifacts.
+caddy_build_workspace: "{{ caddy_build_dir }}/workspace"
+
 # Extra environment variables for the xcaddy build command, merged over the
 # defaults (HOME, GOPATH, PATH). Needed e.g. to build private modules:
 #   caddy_xcaddy_env:

@@ -1,7 +1,6 @@
 ---
-# Test infrastructure only: a Redis server for Caddy's certificate store to
-# point at, and curl for a TLS probe the uri module cannot make (it cannot set
-# SNI, which is how Caddy picks a certificate).
+# Test infrastructure: Redis for Caddy's certificate store, curl for a TLS
+# probe, and packaged Caddy to exercise migration to the custom build.
 - name: Prepare
   hosts: all
   become: true
@@ -10,6 +9,7 @@
     - name: Install the test dependencies
       ansible.builtin.apt:
         name:
+          - caddy
           - redis-server
           - curl
         state: present
@@ -21,3 +21,268 @@
         name: redis-server
         state: started
         enabled: true
+
+    - name: Start packaged Caddy
+      ansible.builtin.systemd:
+        name: caddy
+        state: started
+
+    - name: Read packaged Caddy before the failing runs
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        checksum_algorithm: sha256
+      loop:
+        - /usr/bin/caddy
+        - /etc/caddy/Caddyfile
+      register: caddy_prepare_before
+
+    - name: Create a directory a misplaced workspace would delete
+      ansible.builtin.file:
+        path: /usr/local/src/caddy-sentinel
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Put a file in that directory
+      ansible.builtin.copy:
+        dest: /usr/local/src/caddy-sentinel/keep
+        content: keep
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Run the role with a workspace that climbs out of the build directory
+      block:
+        - name: Include the role with a dot-dot workspace
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../.."  # noqa: role-name[path]
+          vars:
+            caddy_install_method: xcaddy
+            caddy_extra_modules:
+              - github.com/pberkel/caddy-storage-redis@v1.8.1
+            caddy_build_workspace: /usr/local/src/caddy/../caddy-sentinel
+
+        - name: Fail when the dot-dot workspace was accepted
+          ansible.builtin.fail:
+            msg: The role accepted a workspace outside its build directory.
+      rescue:
+        - name: Verify preflight refused the dot-dot workspace
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name == 'Verify the disposable build workspace is safely scoped'
+
+    - name: Create the build directory
+      ansible.builtin.file:
+        path: /usr/local/src/caddy
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Point a workspace symlink at that directory
+      ansible.builtin.file:
+        path: /usr/local/src/caddy/linked-workspace
+        src: /usr/local/src/caddy-sentinel
+        state: link
+        force: true
+
+    - name: Run the role with a workspace that is a symlink
+      block:
+        - name: Include the role with a symlinked workspace
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../.."  # noqa: role-name[path]
+          vars:
+            caddy_install_method: xcaddy
+            caddy_extra_modules:
+              - github.com/pberkel/caddy-storage-redis@v1.8.1
+            caddy_build_workspace: /usr/local/src/caddy/linked-workspace
+
+        - name: Fail when the symlinked workspace was accepted
+          ansible.builtin.fail:
+            msg: The role accepted a workspace that is a symlink.
+      rescue:
+        - name: Verify the host check refused the symlinked workspace
+          ansible.builtin.assert:
+            that:
+              - >-
+                ansible_failed_result.msg
+                is search('^Verify the workspace resolves inside the build directory without symlinks failed\.$')
+      always:
+        - name: Remove the workspace symlink
+          ansible.builtin.file:
+            path: /usr/local/src/caddy/linked-workspace
+            state: absent
+
+    - name: Read the directory a misplaced workspace would delete
+      ansible.builtin.stat:
+        path: /usr/local/src/caddy-sentinel/keep
+      register: caddy_prepare_sentinel
+
+    - name: Verify neither workspace removed anything
+      ansible.builtin.assert:
+        that:
+          - caddy_prepare_sentinel.stat.exists
+
+    - name: Run the role with a module that cannot be built
+      block:
+        - name: Include the role with an unbuildable module
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../.."  # noqa: role-name[path]
+          vars:
+            caddy_install_method: xcaddy
+            caddy_version: v2.11.4
+            caddy_xcaddy_version: v0.4.7
+            caddy_extra_modules:
+              - github.com/pberkel/caddy-storage-redis@v1.8.1
+              - example.invalid/caddy-module-that-does-not-exist
+
+        - name: Fail when the unbuildable module was accepted
+          ansible.builtin.fail:
+            msg: The role finished although its build could not succeed.
+      rescue:
+        - name: Verify the failure came from the build
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_result.msg is search('^Build Caddy with extra modules failed\.$')
+
+    - name: Verify the failing build left packaged Caddy serving
+      ansible.builtin.include_tasks: tasks/packaged-caddy-intact.yml
+
+    - name: Record a stamp that matches the converge build
+      ansible.builtin.copy:
+        dest: /usr/local/src/caddy/build.stamp
+        content: &caddy_prepare_stamp >-
+          caddy=v2.11.4
+          go={{ (lookup('file', playbook_dir ~ '/../../defaults/main.yml') | from_yaml).caddy_go_version }}
+          xcaddy=v0.4.7
+          modules=github.com/pberkel/caddy-storage-redis@v1.8.1
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Run the role with a configuration the built binary rejects
+      block:
+        - name: Include the role with an invalid global option
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../.."  # noqa: role-name[path]
+          vars:
+            caddy_install_method: xcaddy
+            caddy_version: v2.11.4
+            caddy_xcaddy_version: v0.4.7
+            caddy_extra_modules:
+              - github.com/pberkel/caddy-storage-redis@v1.8.1
+            caddy_global_extra: not_a_caddy_global_option
+
+        - name: Fail when the invalid configuration was accepted
+          ansible.builtin.fail:
+            msg: The role finished although its configuration is invalid.
+      rescue:
+        - name: Verify the failure came from validating with the built binary
+          ansible.builtin.assert:
+            that:
+              - >-
+                ansible_failed_result.msg
+                is search('^Validate the configuration with the built binary failed\.$')
+
+    - name: Verify the rejected configuration left packaged Caddy serving
+      ansible.builtin.include_tasks: tasks/packaged-caddy-intact.yml
+      vars:
+        caddy_prepare_expect_stamp: true
+
+    - name: Make the copy of the built binary fail after the package is removed
+      ansible.builtin.copy:
+        dest: /etc/dpkg/dpkg.cfg.d/zz-molecule-copy-failure
+        content: |
+          post-invoke=rm -f /usr/local/src/caddy/caddy-staging
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Run the role while the copy fails
+      block:
+        - name: Include the role with a valid build
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../.."  # noqa: role-name[path]
+          vars:
+            caddy_install_method: xcaddy
+            caddy_version: v2.11.4
+            caddy_xcaddy_version: v0.4.7
+            caddy_extra_modules:
+              - github.com/pberkel/caddy-storage-redis@v1.8.1
+
+        - name: Fail when the copy did not fail
+          ansible.builtin.fail:
+            msg: The role finished although its binary could not be copied.
+      rescue:
+        - name: Verify the copy failed and the previous Caddy was restored
+          ansible.builtin.assert:
+            that:
+              - >-
+                ansible_failed_result.msg
+                is search('^Install built Caddy binary failed; the previous Caddy was restored\.$')
+      always:
+        - name: Let the copy succeed again
+          ansible.builtin.file:
+            path: /etc/dpkg/dpkg.cfg.d/zz-molecule-copy-failure
+            state: absent
+
+    - name: Read the package state after the rollback
+      ansible.builtin.command:
+        argv:
+          - dpkg-query
+          - --show
+          - --showformat=${db:Status-Status}
+          - caddy
+      changed_when: false
+      register: caddy_prepare_package
+
+    - name: Read the restored files
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        checksum_algorithm: sha256
+      loop:
+        - /usr/bin/caddy
+        - /etc/caddy/Caddyfile
+        - /etc/systemd/system/caddy.service
+        - /usr/local/src/caddy/build.stamp
+        - /usr/local/src/caddy/rollback
+      register: caddy_prepare_restored
+
+    - name: Collect services after the rollback
+      ansible.builtin.service_facts:
+
+    - name: Verify the rollback restored the packaged Caddy
+      ansible.builtin.assert:
+        that:
+          - caddy_prepare_package.stdout == 'config-files'
+          - caddy_prepare_restored.results[0].stat.checksum == caddy_prepare_before.results[0].stat.checksum
+          - caddy_prepare_restored.results[1].stat.checksum == caddy_prepare_before.results[1].stat.checksum
+          - caddy_prepare_restored.results[2].stat.isreg | default(false)
+          - not caddy_prepare_restored.results[3].stat.exists
+          - not caddy_prepare_restored.results[4].stat.exists
+          - ansible_facts.services['caddy.service'].state == 'running'
+
+    - name: Remove the unit restored by the rollback
+      ansible.builtin.file:
+        path: /etc/systemd/system/caddy.service
+        state: absent
+
+    - name: Reinstall packaged Caddy for the migration
+      ansible.builtin.apt:
+        name: caddy
+        state: present
+
+    - name: Start the reinstalled Caddy
+      ansible.builtin.systemd:
+        name: caddy
+        state: started
+        daemon_reload: true
+
+    - name: Record a stamp that matches the converge build again
+      ansible.builtin.copy:
+        dest: /usr/local/src/caddy/build.stamp
+        content: *caddy_prepare_stamp
+        owner: root
+        group: root
+        mode: "0644"

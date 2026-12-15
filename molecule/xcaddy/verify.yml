@@ -4,6 +4,9 @@
   become: true
   gather_facts: false
   tasks:
+    - name: Collect installed package facts
+      ansible.builtin.package_facts:
+
     - name: Collect service facts
       ansible.builtin.service_facts:
 
@@ -44,6 +47,7 @@
       ansible.builtin.assert:
         that:
           - ansible_facts.services['caddy.service'].state == 'running'
+          - "'caddy' not in ansible_facts.packages"
           # The pin is the point: an unpinned build follows upstream releases
           # and swaps the binary under a running edge node.
           - "'v2.11.4' in caddy_verify_version.stdout"
@@ -55,9 +59,26 @@
         that:
           - "'caddy=v2.11.4' in caddy_verify_stamp"
           - "('go=' ~ caddy_verify_go_version) in caddy_verify_stamp"
+          - "'xcaddy=v0.4.7' in caddy_verify_stamp"
           - "'modules=github.com/pberkel/caddy-storage-redis' in caddy_verify_stamp"
       vars:
         caddy_verify_stamp: "{{ caddy_verify_files.results[0].content | b64decode }}"
+
+    - name: Check for persistent xcaddy build artifacts
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /usr/local/src/caddy/workspace
+        - /usr/local/src/caddy/caddy-staging
+        - /usr/local/src/caddy/caddy-staging.env
+        - /usr/local/src/caddy/Caddyfile-staging
+        - /usr/local/src/caddy/rollback
+      register: caddy_verify_build_artifacts
+
+    - name: Verify xcaddy build artifacts were cleaned
+      ansible.builtin.assert:
+        that:
+          - caddy_verify_build_artifacts.results | map(attribute='stat.exists') | select | list | length == 0
 
     # --environ prints every variable in the drop-in — which is the documented
     # home for ACME provider tokens — into the journal on every start.
