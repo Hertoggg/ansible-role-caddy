@@ -69,15 +69,6 @@
 - name: Set up the xcaddy build
   when: caddy_install_method == 'xcaddy'
   block:
-    # A host can move from the apt path to xcaddy, leaving the package installed
-    # while /usr/bin/caddy is replaced by the custom build. A later dist-upgrade
-    # would then overwrite that binary with stock Caddy and remove its modules.
-    - name: Remove packaged Caddy before installing a custom build
-      ansible.builtin.apt:
-        name: caddy
-        state: absent
-        lock_timeout: "{{ caddy_apt_lock_timeout }}"
-
     - name: Ensure the build directory exists
       ansible.builtin.file:
         path: "{{ caddy_build_dir }}"
@@ -133,10 +124,29 @@
       register: caddy_installed_stamp
       failed_when: false
 
+    - name: Read the state of a packaged Caddy
+      ansible.builtin.command:
+        argv:
+          - dpkg-query
+          - --show
+          - --showformat=${db:Status-Status}
+          - caddy
+      register: caddy_package_status
+      changed_when: false
+      failed_when: caddy_package_status.rc not in [0, 1]
+      check_mode: false
+
+    - name: Note whether packaged Caddy is installed
+      ansible.builtin.set_fact:
+        caddy_package_installed: >-
+          {{ caddy_package_status.rc == 0
+             and caddy_package_status.stdout | trim not in ['', 'not-installed', 'config-files'] }}
+
     - name: Decide whether Caddy must be rebuilt
       ansible.builtin.set_fact:
         caddy_build_required: >-
           {{ not caddy_binary.stat.exists
+             or caddy_package_installed | bool
              or caddy_installed_stamp.content is not defined
              or (caddy_installed_stamp.content | b64decode | trim)
                 != (caddy_build_signature | trim) }}
@@ -259,6 +269,45 @@
             executable: /bin/sh
           environment: "{{ caddy_build_env }}"
           changed_when: false
+
+        - name: Read the version of the built binary
+          ansible.builtin.command:
+            argv:
+              - "{{ caddy_build_dir }}/caddy-staging"
+              - version
+          register: caddy_staged_version
+          changed_when: false
+
+        - name: Read the modules of the built binary
+          ansible.builtin.command:
+            argv:
+              - "{{ caddy_build_dir }}/caddy-staging"
+              - list-modules
+              - --packages
+          register: caddy_staged_modules
+          changed_when: false
+
+        - name: Verify the built binary before replacing the installed one
+          ansible.builtin.assert:
+            that:
+              - caddy_version | default('', true) in ['', 'latest']
+                or caddy_staged_version.stdout is search('^' ~ (caddy_version | regex_escape) ~ '(\\s|$)')
+              - caddy_staged_module_paths | reject('in', caddy_staged_modules.stdout) | list | length == 0
+            fail_msg: >-
+              The built binary reports {{ caddy_staged_version.stdout | trim }} and lacks
+              {{ caddy_staged_module_paths | reject('in', caddy_staged_modules.stdout) | join(', ') or 'no module' }};
+              the installed Caddy was left in place.
+            quiet: true
+          vars:
+            caddy_staged_module_paths: >-
+              {{ caddy_extra_modules | map('regex_replace', '[@=].*$', '') | map('trim') | list }}
+
+        - name: Remove packaged Caddy before installing the built binary
+          ansible.builtin.apt:
+            name: caddy
+            state: absent
+            lock_timeout: "{{ caddy_apt_lock_timeout }}"
+          when: caddy_package_installed | bool
 
         - name: Install built Caddy binary
           ansible.builtin.copy:

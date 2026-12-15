@@ -21,3 +21,75 @@
         name: redis-server
         state: started
         enabled: true
+
+    - name: Start packaged Caddy
+      ansible.builtin.systemd:
+        name: caddy
+        state: started
+
+    - name: Read packaged Caddy before a failing build
+      ansible.builtin.stat:
+        path: /usr/bin/caddy
+        checksum_algorithm: sha256
+      register: caddy_prepare_binary_before
+
+    - name: Run the role with a module that cannot be built
+      block:
+        - name: Include the role with an unbuildable module
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../.."  # noqa: role-name[path]
+          vars:
+            caddy_install_method: xcaddy
+            caddy_version: v2.11.4
+            caddy_go_version: "1.26.7"
+            caddy_xcaddy_version: v0.4.7
+            caddy_extra_modules:
+              - github.com/pberkel/caddy-storage-redis
+              - example.invalid/caddy-module-that-does-not-exist
+
+        - name: Fail when the unbuildable module was accepted
+          ansible.builtin.fail:
+            msg: The role finished although its build could not succeed.
+      rescue:
+        - name: Verify the failure came from the build
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name == 'Build Caddy with extra modules'
+
+    - name: Collect packages after the failing build
+      ansible.builtin.package_facts:
+
+    - name: Collect services after the failing build
+      ansible.builtin.service_facts:
+
+    - name: Read the Caddy binary after the failing build
+      ansible.builtin.stat:
+        path: /usr/bin/caddy
+        checksum_algorithm: sha256
+      register: caddy_prepare_binary_after
+
+    - name: Check for a build stamp after the failing build
+      ansible.builtin.stat:
+        path: /usr/local/src/caddy/build.stamp
+      register: caddy_prepare_stamp
+
+    - name: Verify the failing build left packaged Caddy serving
+      ansible.builtin.assert:
+        that:
+          - "'caddy' in ansible_facts.packages"
+          - caddy_prepare_binary_after.stat.checksum == caddy_prepare_binary_before.stat.checksum
+          - ansible_facts.services['caddy.service'].state == 'running'
+          - not caddy_prepare_stamp.stat.exists
+
+    - name: Record a stamp that matches the converge build
+      ansible.builtin.copy:
+        dest: /usr/local/src/caddy/build.stamp
+        content: >-
+          caddy=v2.11.4
+          go=1.26.7
+          go_arch={{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts.architecture] }}
+          xcaddy=v0.4.7
+          modules=github.com/pberkel/caddy-storage-redis
+        owner: root
+        group: root
+        mode: "0644"

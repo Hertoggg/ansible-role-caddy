@@ -13,8 +13,8 @@ Two install paths:
 - **`xcaddy`** — builds a custom binary when you need third-party modules
   (e.g. DNS providers for ACME-DNS, `cache-handler`, geoip). Opt in with
   `caddy_install_method: xcaddy` + `caddy_extra_modules`. This path removes an
-  existing Caddy package so a later package upgrade cannot overwrite the custom
-  binary and remove its compiled-in modules.
+  existing Caddy package once the custom binary has been built and checked, so
+  a later package upgrade cannot overwrite it and remove its compiled-in modules.
 
 ## Requirements
 
@@ -218,10 +218,16 @@ and restart the service to install it.
 Bumping `caddy_go_version` replaces an installed toolchain rather than being
 ignored, so the pin is real on hosts that already have Go.
 
-The `xcaddy` path removes an installed Caddy package before evaluating the build
-stamp. This both forces a rebuild when migrating from the package path and keeps
-future `apt upgrade` or `dist-upgrade` runs from replacing the custom binary with
-stock Caddy.
+An installed Caddy package counts as a reason to build, whatever the stamp says:
+it is how a host migrating from the `apt` path arrives, and it is also how a
+custom binary gets replaced by stock Caddy after an `apt upgrade` or
+`dist-upgrade`. The package stays until the new binary has been built and has
+reported the pinned `caddy_version` and every module in `caddy_extra_modules`;
+only then is it removed, immediately before the built binary is copied into
+place. A build or a check that fails leaves the package, its binary and the
+running service as they were. Removing the package stops Caddy, so a migration
+has a short outage until the role starts the service again after rendering its
+configuration.
 
 ## Secrets and file modes
 
