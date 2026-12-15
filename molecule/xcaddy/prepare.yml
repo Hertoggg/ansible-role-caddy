@@ -44,10 +44,9 @@
           vars:
             caddy_install_method: xcaddy
             caddy_version: v2.11.4
-            caddy_go_version: "1.26.7"
             caddy_xcaddy_version: v0.4.7
             caddy_extra_modules:
-              - github.com/pberkel/caddy-storage-redis
+              - github.com/pberkel/caddy-storage-redis@v1.8.1
               - example.invalid/caddy-module-that-does-not-exist
 
         - name: Fail when the unbuildable module was accepted
@@ -67,10 +66,9 @@
         dest: /usr/local/src/caddy/build.stamp
         content: &caddy_prepare_stamp >-
           caddy=v2.11.4
-          go=1.26.7
-          go_arch={{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts.architecture] }}
+          go={{ (lookup('file', playbook_dir ~ '/../../defaults/main.yml') | from_yaml).caddy_go_version }}
           xcaddy=v0.4.7
-          modules=github.com/pberkel/caddy-storage-redis
+          modules=github.com/pberkel/caddy-storage-redis@v1.8.1
         owner: root
         group: root
         mode: "0644"
@@ -83,10 +81,9 @@
           vars:
             caddy_install_method: xcaddy
             caddy_version: v2.11.4
-            caddy_go_version: "1.26.7"
             caddy_xcaddy_version: v0.4.7
             caddy_extra_modules:
-              - github.com/pberkel/caddy-storage-redis
+              - github.com/pberkel/caddy-storage-redis@v1.8.1
             caddy_global_extra: not_a_caddy_global_option
 
         - name: Fail when the invalid configuration was accepted
@@ -122,10 +119,9 @@
           vars:
             caddy_install_method: xcaddy
             caddy_version: v2.11.4
-            caddy_go_version: "1.26.7"
             caddy_xcaddy_version: v0.4.7
             caddy_extra_modules:
-              - github.com/pberkel/caddy-storage-redis
+              - github.com/pberkel/caddy-storage-redis@v1.8.1
 
         - name: Fail when the copy did not fail
           ansible.builtin.fail:

@@ -1,5 +1,11 @@
 # ansible-role-caddy
 
+`caddy_access_log_journal` (default `false`) switches enabled access logs to
+stderr/journald with JSON fields. It removes request URI, request headers, TLS
+details and response headers before output, and adds site, upstream timing and
+the optional `X-JJstreams-Playback-Session` response header as a session ID.
+File logging remains the default. Deploy journal shipping in the caller.
+
 Installs and configures the [Caddy](https://caddyserver.com/) reverse proxy on
 Debian. Ships a generic Caddyfile template that turns a list of sites into
 reverse-proxy blocks with optional IP allowlists, per-path restrictions, an
@@ -9,7 +15,9 @@ Two install paths:
 
 - **`apt`** (default) — Caddy's official cloudsmith repo. Covers everything the
   bundled HTTP handlers do (`reverse_proxy`, `metrics`, `file_server`,
-  `respond`, `remote_ip`, …).
+  `respond`, `remote_ip`, …). A host already carrying the distribution's `caddy`
+  package is moved onto this repository's build, since `present` alone would
+  leave it on the older one indefinitely.
 - **`xcaddy`** — builds a custom binary when you need third-party modules
   (e.g. DNS providers for ACME-DNS, `cache-handler`, geoip). Opt in with
   `caddy_install_method: xcaddy` + `caddy_extra_modules`. This path removes an
@@ -26,6 +34,11 @@ Two install paths:
 - For the test suite: Docker, plus the pins in `requirements-test.txt`. See
   [Testing](#testing).
 
+The role-owned `xcaddy` systemd unit restarts Caddy after a failed start. This
+lets a node recover when a remote storage or DNS dependency becomes reachable
+shortly after boot; rendered configurations are validated before installation,
+so a bad managed Caddyfile is still rejected before it reaches the service.
+
 ## Role variables
 
 See [`defaults/main.yml`](defaults/main.yml) for the full list. The important
@@ -35,10 +48,11 @@ ones:
 | --- | --- | --- |
 | `caddy_install_method` | `apt` | `apt` or `xcaddy` |
 | `caddy_apt_package_state` | `present` | `latest` to let a run upgrade the packaged Caddy |
+| `caddy_apt_package_version` | `""` | Exact Debian package version; empty retains the package-state policy |
 | `caddy_apt_repo_url` | cloudsmith | Base URL of Caddy's apt repository |
 | `caddy_extra_modules` | `[]` | Module import paths, only used with `xcaddy` |
 | `caddy_version` | `""` | Caddy git tag to build. Empty builds whatever is latest — pin it for anything serving traffic |
-| `caddy_go_version` | `"1.27.1"` | Go toolchain for `xcaddy` builds. Bumping it replaces an installed toolchain |
+| `caddy_go_version` | `"1.26.8"` | Go toolchain for `xcaddy` builds. Bumping it replaces an installed toolchain |
 | `caddy_go_checksum` | `""` | Optional `sha256:…` for the Go tarball |
 | `caddy_go_arch_map` | amd64/arm64 | `ansible_facts.architecture` → Go release architecture |
 | `caddy_xcaddy_version` | `latest` | xcaddy version used as the build tool |
@@ -51,7 +65,9 @@ ones:
 | `caddy_acme_email` | `""` | ACME contact for Let's Encrypt |
 | `caddy_acme_dns` | `""` | Global DNS-01 provider + args (`acme_dns <value>`). Needed for wildcard certs and split-horizon/internal HTTPS |
 | `caddy_global_extra` | `""` | Raw directives injected verbatim into the global options block (e.g. a clustered `storage` backend) |
-| `caddy_systemd_env` | `{}` | Env vars injected via a systemd drop-in |
+| `caddy_systemd_env` | `{}` | Env vars for the service, e.g. ACME provider tokens |
+| `caddy_systemd_env_file` | `{{ caddy_config_dir }}/caddy.env` | Where those vars are written; read by systemd and by Caddyfile validation |
+| `caddy_no_log` | `true` | Keep the secret-bearing tasks out of the log. `false` for one run to read a validation failure |
 | `caddy_metrics_bind` | `""` | Bind address for the metrics server. `""` disables it |
 | `caddy_metrics_port` | `9090` | Metrics server port |
 | `caddy_metrics_allow_ips` | `[]` | IPs/CIDRs allowed to reach `/metrics` |
@@ -64,6 +80,13 @@ caddy_sites:
     upstream: "10.0.0.5:8080"        # required — backend host:port, space-separated for several
     upstream_tls_skip_verify: true    # optional — proxy over HTTPS to a self-signed upstream
     lb_policy: round_robin            # optional — policy across multiple upstreams
+    request_affinity:                 # optional — path-derived sticky key
+      enabled: true
+      header: X-Internal-Affinity-Key
+      fallback_policy: least_conn
+      rules:
+        - name: user
+          pattern: ^/users/(?P<key>[^/]+)(?:/|$)
     lb_retries: 2                     # optional — retries against other upstreams
     health_uri: /healthz              # optional — enables ACTIVE health checks
     health_interval: 10s              # optional — probe frequency (default 30s)
@@ -121,6 +144,21 @@ caddy_sites:
     `max_fails` sets how many failures within that window it takes, and
     `unhealthy_status`, `unhealthy_latency` and `unhealthy_request_count` decide
     what counts as a failure in the first place.
+- `request_affinity` → captures a named `key` from one or more request-path
+  regular expressions, writes it to an internal request header, and selects an
+  upstream with Caddy's `header` hash policy. Rules are evaluated in declaration
+  order; unmatched paths use `fallback_policy`. The role removes any incoming
+  header before deriving the key and removes it again before proxying, so it is
+  neither client-controlled nor an application interface. Caddy's directive
+  sorting would otherwise move the unconditional removal around the matched
+  setters, so the role wraps only that header sequence in `route`. The proxy
+  remains top-level so `respond` and other access directives retain Caddy's
+  normal precedence over it. Every pattern must contain a named `(?P<key>...)`
+  capture. Enabled affinity is mutually exclusive with `lb_policy`; `enabled:
+  false` allows a caller to stage the configuration while retaining its existing
+  policy. `fallback_policy: random` emits Caddy's
+  backward-compatible implicit default; any other fallback requires a Caddy
+  release that supports nested selection-policy blocks.
 - `access_log: true` → the role pre-creates `{{ caddy_log_dir }}/<host>.access.log`
   as `caddy:caddy` mode `0600` before reload and configures the site to write JSON
   access logs there. Characters that cannot appear in a filename are replaced with
@@ -198,18 +236,19 @@ how the jjstreams playbook in this repo factors out its shared admin allowlist
 
 The build is expensive and it replaces the binary that serves live traffic, so it
 is driven by a stamp rather than run on every play. `{{ caddy_build_dir }}/build.stamp`
-records the version, module list and Go toolchain the installed binary came from,
+records the Caddy version, module list, Go toolchain and xcaddy version the installed binary came from,
 and the build only re-runs when the request no longer matches it:
 
 ```yaml
 caddy_install_method: xcaddy
 caddy_version: v2.11.4                     # pin it
 caddy_go_version: "1.26.7"
+caddy_xcaddy_version: v0.4.7
 caddy_extra_modules:
-  - github.com/pberkel/caddy-storage-redis
+  - github.com/pberkel/caddy-storage-redis@v1.8.1
 ```
 
-Editing any of those three triggers exactly one rebuild; running the playbook
+Editing any of those pins triggers exactly one rebuild; running the playbook
 again does not. Leaving `caddy_version` empty means "whatever xcaddy resolves as
 latest **at build time**", which is fine for a lab and a bad idea for an edge
 node: the next unrelated deploy that happens to rebuild will move Caddy forward
@@ -224,11 +263,12 @@ custom binary gets replaced by stock Caddy after an `apt upgrade` or
 `dist-upgrade`. The package stays until the new binary has been built, reports the pinned
 `caddy_version`, names every module in `caddy_extra_modules` exactly in its
 build information or module list, and accepts the configuration with
-`caddy validate`. A build or a check that fails leaves the package, its binary
+`caddy validate`, reading the same environment file the service will get. A build or a check that fails leaves the package, its binary
 and the running service as they were.
 
 Before the swap the role copies the current binary, the unit it runs from, the
-`caddy.service` drop-in and the Caddyfile into `{{ caddy_build_dir }}/rollback`.
+`caddy.service` drop-in, the environment file and the Caddyfile into
+`{{ caddy_build_dir }}/rollback` (root only).
 It then removes the package with `dpkg --remove`, which keeps configuration
 files, and copies the built binary into place. Any failure from there until the
 service has started restores those files, removes what did not exist before,
@@ -248,6 +288,7 @@ they land in are not world-readable:
 | --- | --- | --- |
 | `{{ caddy_config_dir }}` | `root:caddy` | `0750` |
 | `{{ caddy_caddyfile }}` | `root:caddy` | `0640` |
+| `{{ caddy_systemd_env_file }}` | `root:caddy` | `0640` |
 | `caddy.service.d/override.conf` | `root:caddy` | `0640` |
 | `{{ caddy_data_dir }}` (certs, ACME keys) | `caddy:caddy` | `0750` |
 | `<host>.access.log` | `caddy:caddy` | `0600` |
@@ -259,6 +300,28 @@ the unit belongs to the package and does carry the flag, so when
 without it. Set `caddy_systemd_hide_environ: false` to keep the package's
 invocation verbatim — worth doing if a future package revision adds a flag to
 `ExecStart` that matters to you.
+
+`caddy_systemd_env` is written to `caddy_systemd_env_file` and nowhere else: the
+drop-in pulls it in with `EnvironmentFile=`, and Caddyfile validation reads the
+same file with `caddy validate --envfile`, so environment-backed DNS and storage
+credentials are available during validation the way they are to the running
+service. Passing them to the validating task as an Ansible `environment` would
+work too, but Ansible implements that by prepending `VAR='value'` to the module's
+command line, where any local user on the managed node can read them out of `ps`
+until the play ends.
+
+The file is written with single-quoted values — the one form systemd and Caddy
+parse identically. Caddy's `--envfile` parser cuts a value at the first `#`
+regardless of quoting, so a value containing `#` or `'` cannot mean the same
+thing to the validator and to the running service; preflight rejects both rather
+than let them diverge silently.
+
+The tasks that write the Caddyfile and the environment file suppress Ansible
+output, including `--diff` and validation errors, because both carry credentials.
+The cost is that a Caddyfile Caddy refuses to validate fails with nothing but
+"the output has been hidden" — no directive, line number or path. Run once with
+`caddy_no_log: false` to get the validator's message back, and put it back
+afterwards.
 
 ## Tags
 

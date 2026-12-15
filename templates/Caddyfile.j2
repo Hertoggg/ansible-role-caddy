@@ -1,4 +1,22 @@
 {
+{% if caddy_access_log_journal | bool %}
+    log default {
+        output stderr
+        format filter {
+            fields {
+                request>uri delete
+                request>headers delete
+                request>tls delete
+                resp_headers delete
+                err delete
+                error delete
+                trace delete
+                err_trace delete
+            }
+            wrap json
+        }
+    }
+{% endif %}
 {% if caddy_acme_email %}
     email {{ caddy_acme_email }}
 {% endif %}
@@ -51,6 +69,25 @@ http://{{ caddy_metrics_bind }}:{{ caddy_metrics_port }} {
 {{ site.host }} {
 {% if site.access_log | default(false) %}
     log {
+{% if caddy_access_log_journal | bool %}
+        output stderr
+        format append {
+            fields {
+                component playback
+                event caddy_access
+                site {{ site.host }}
+            }
+            wrap filter {
+                fields {
+                    request>uri delete
+                    request>headers delete
+                    request>tls delete
+                    resp_headers delete
+                }
+                wrap json
+            }
+        }
+{% else %}
         output file {{ caddy_log_dir }}/{{ site.host
             | regex_replace('[^A-Za-z0-9._-]', '_') }}.access.log {
             roll_size 100MiB
@@ -58,7 +95,14 @@ http://{{ caddy_metrics_bind }}:{{ caddy_metrics_port }} {
             roll_keep_for 48h
         }
         format json
+{% endif %}
     }
+{% if caddy_access_log_journal | bool %}
+    log_append edge_upstream_host {rp.upstream.host}
+    log_append edge_upstream_duration_ms {rp.upstream.duration_ms}
+    log_append edge_upstream_latency_ms {rp.upstream.latency_ms}
+    log_append session_id {http.response.header.X-JJstreams-Playback-Session}
+{% endif %}
 {% endif %}
 {% if site.allow_ips | default([]) | length > 0 %}
     # Whole-site allowlist, expressed as a deny for everyone else so that
@@ -90,6 +134,8 @@ http://{{ caddy_metrics_bind }}:{{ caddy_metrics_port }} {
 {% if site.extra_directives is defined %}
 {{ site.extra_directives | indent(4, first=True) }}
 {% endif %}
+{% set request_affinity = site.request_affinity | default({}) %}
+{% set request_affinity_enabled = request_affinity.enabled | default(true) | bool if site.request_affinity is defined else false %}
 {% set rp_opts = [] %}
 {# Load balancing #}
 {% if site.lb_policy is defined %}{% set _ = rp_opts.append('lb_policy ' ~ site.lb_policy) %}{% endif %}
@@ -109,6 +155,39 @@ http://{{ caddy_metrics_bind }}:{{ caddy_metrics_port }} {
 {% if site.unhealthy_status is defined %}{% set _ = rp_opts.append('unhealthy_status ' ~ site.unhealthy_status | join(' ')) %}{% endif %}
 {% if site.unhealthy_latency is defined %}{% set _ = rp_opts.append('unhealthy_latency ' ~ site.unhealthy_latency) %}{% endif %}
 {% if site.unhealthy_request_count is defined %}{% set _ = rp_opts.append('unhealthy_request_count ' ~ site.unhealthy_request_count) %}{% endif %}
+{% if request_affinity_enabled %}
+{% for rule in request_affinity.rules %}
+    @request_affinity_{{ loop.index }} path_regexp {{ rule.name }} {{ rule.pattern }}
+{% endfor %}
+
+    # Derive the routing key from the request path. Keep only these header
+    # mutations in route: wrapping reverse_proxy here would move it ahead of
+    # top-level access denials such as respond directives.
+    route {
+        request_header -{{ request_affinity.header }}
+{% for rule in request_affinity.rules %}
+        request_header @request_affinity_{{ loop.index }} {{ request_affinity.header }} {{ '{re.' ~ rule.name ~ '.key}' }}
+{% endfor %}
+    }
+    reverse_proxy {{ site.upstream }} {
+{% if request_affinity.fallback_policy != 'random' %}
+        lb_policy header {{ request_affinity.header }} {
+            fallback {{ request_affinity.fallback_policy }}
+        }
+{% else %}
+        lb_policy header {{ request_affinity.header }}
+{% endif %}
+{% for opt in rp_opts %}
+        {{ opt }}
+{% endfor %}
+        header_up -{{ request_affinity.header }}
+{% if site.upstream_tls_skip_verify | default(false) %}
+        transport http {
+            tls_insecure_skip_verify
+        }
+{% endif %}
+    }
+{% else %}
 {% if rp_opts or site.upstream_tls_skip_verify | default(false) %}
     reverse_proxy {{ site.upstream }} {
 {% for opt in rp_opts %}
@@ -122,6 +201,7 @@ http://{{ caddy_metrics_bind }}:{{ caddy_metrics_port }} {
     }
 {% else %}
     reverse_proxy {{ site.upstream }}
+{% endif %}
 {% endif %}
 }
 
