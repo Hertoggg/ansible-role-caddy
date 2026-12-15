@@ -221,13 +221,22 @@ ignored, so the pin is real on hosts that already have Go.
 An installed Caddy package counts as a reason to build, whatever the stamp says:
 it is how a host migrating from the `apt` path arrives, and it is also how a
 custom binary gets replaced by stock Caddy after an `apt upgrade` or
-`dist-upgrade`. The package stays until the new binary has been built and has
-reported the pinned `caddy_version` and every module in `caddy_extra_modules`;
-only then is it removed, immediately before the built binary is copied into
-place. A build or a check that fails leaves the package, its binary and the
-running service as they were. Removing the package stops Caddy, so a migration
+`dist-upgrade`. The package stays until the new binary has been built, reports the pinned
+`caddy_version`, names every module in `caddy_extra_modules` exactly in its
+build information or module list, and accepts the configuration with
+`caddy validate`. A build or a check that fails leaves the package, its binary
+and the running service as they were.
+
+Before the swap the role copies the current binary, the unit it runs from, the
+`caddy.service` drop-in and the Caddyfile into `{{ caddy_build_dir }}/rollback`.
+It then removes the package with `dpkg --remove`, which keeps configuration
+files, and copies the built binary into place. Any failure from there until the
+service has started restores those files, removes what did not exist before,
+drops the build stamp so the next run builds again, and starts Caddy if it was
+running; the run still fails. Removing the package stops Caddy, so a migration
 has a short outage until the role starts the service again after rendering its
-configuration.
+configuration. A restart notified by the swap runs as a handler after the role
+and is not covered by the rollback.
 
 ## Secrets and file modes
 

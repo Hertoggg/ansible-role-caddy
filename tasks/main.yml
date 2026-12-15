@@ -3,21 +3,48 @@
   ansible.builtin.import_tasks: preflight.yml
   tags: [caddy, install, config]
 
-- name: Run install tasks
-  ansible.builtin.import_tasks: install.yml
-  tags: [caddy, install]
+- name: Install, configure and start Caddy
+  block:
+    - name: Start without a pending rollback
+      ansible.builtin.set_fact:
+        caddy_binary_swapped: false
+      tags: [always]
 
-- name: Run config tasks
-  ansible.builtin.import_tasks: config.yml
-  tags: [caddy, config]
+    - name: Run install tasks
+      ansible.builtin.import_tasks: install.yml
+      tags: [caddy, install]
 
-# After config, not at the end of install.yml: on the xcaddy path there is no
-# package-provided /etc/caddy/Caddyfile, so starting before the template has
-# been rendered exits with "no such file or directory".
-- name: Enable and start Caddy
-  ansible.builtin.systemd:
-    name: caddy
-    state: started
-    enabled: true
-    daemon_reload: true
-  tags: [caddy, install, config]
+    - name: Run config tasks
+      ansible.builtin.import_tasks: config.yml
+      tags: [caddy, config]
+
+    # After config, not at the end of install.yml: on the xcaddy path there is no
+    # package-provided /etc/caddy/Caddyfile, so starting before the template has
+    # been rendered exits with "no such file or directory".
+    - name: Enable and start Caddy
+      ansible.builtin.systemd:
+        name: caddy
+        state: started
+        enabled: true
+        daemon_reload: true
+      tags: [caddy, install, config]
+
+    - name: Remove the rollback copy
+      ansible.builtin.file:
+        path: "{{ caddy_rollback_dir }}"
+        state: absent
+      when: caddy_binary_swapped | bool
+      tags: [caddy, install, config]
+
+  rescue:
+    - name: Roll back to the previous Caddy
+      ansible.builtin.import_tasks: rollback.yml
+      when: caddy_binary_swapped | default(false) | bool
+      tags: [caddy, install, config]
+
+    - name: Report the failure
+      ansible.builtin.fail:
+        msg: >-
+          {{ ansible_failed_task.name }} failed{{ '; the previous Caddy was restored'
+          if caddy_binary_swapped | default(false) | bool else '' }}.
+      tags: [caddy, install, config]

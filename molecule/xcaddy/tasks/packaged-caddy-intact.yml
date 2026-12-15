@@ -1,0 +1,25 @@
+---
+- name: Collect packages
+  ansible.builtin.package_facts:
+
+- name: Collect services
+  ansible.builtin.service_facts:
+
+- name: Read the Caddy binary and the build directory
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    checksum_algorithm: sha256
+  loop:
+    - /usr/bin/caddy
+    - /usr/local/src/caddy/build.stamp
+    - /usr/local/src/caddy/rollback
+  register: caddy_prepare_after
+
+- name: Verify packaged Caddy is installed, unchanged and running
+  ansible.builtin.assert:
+    that:
+      - "'caddy' in ansible_facts.packages"
+      - caddy_prepare_after.results[0].stat.checksum == caddy_prepare_before.results[0].stat.checksum
+      - ansible_facts.services['caddy.service'].state == 'running'
+      - caddy_prepare_after.results[1].stat.exists == (caddy_prepare_expect_stamp | default(false))
+      - not caddy_prepare_after.results[2].stat.exists

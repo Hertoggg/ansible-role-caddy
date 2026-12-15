@@ -1,0 +1,41 @@
+---
+- name: Restore the files saved before the swap
+  ansible.builtin.copy:
+    src: "{{ caddy_rollback_dir }}/{{ item.item.name }}"
+    dest: "{{ item.item.path }}"
+    remote_src: true
+    owner: "{{ item.stat.pw_name }}"
+    group: "{{ item.stat.gr_name }}"
+    mode: "{{ item.stat.mode }}"
+  loop: >-
+    {{ caddy_rollback_sources.results
+       | selectattr('stat.isreg', 'defined') | selectattr('stat.isreg') | list }}
+  loop_control:
+    label: "{{ item.item.path }}"
+
+- name: Remove the files that did not exist before the swap
+  ansible.builtin.file:
+    path: "{{ item.item.path }}"
+    state: absent
+  loop: >-
+    {{ caddy_rollback_sources.results | rejectattr('stat.isreg', 'defined') | list
+       + caddy_rollback_sources.results
+         | selectattr('stat.isreg', 'defined') | rejectattr('stat.isreg') | list }}
+  loop_control:
+    label: "{{ item.item.path }}"
+
+- name: Forget the build that was rolled back
+  ansible.builtin.file:
+    path: "{{ caddy_build_dir }}/build.stamp"
+    state: absent
+
+- name: Start the restored Caddy
+  ansible.builtin.systemd:
+    name: caddy
+    state: "{{ 'started' if caddy_rollback_start | bool else omit }}"
+    daemon_reload: true
+
+- name: Remove the rollback copy
+  ansible.builtin.file:
+    path: "{{ caddy_rollback_dir }}"
+    state: absent

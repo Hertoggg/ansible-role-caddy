@@ -27,11 +27,14 @@
         name: caddy
         state: started
 
-    - name: Read packaged Caddy before a failing build
+    - name: Read packaged Caddy before the failing runs
       ansible.builtin.stat:
-        path: /usr/bin/caddy
+        path: "{{ item }}"
         checksum_algorithm: sha256
-      register: caddy_prepare_binary_before
+      loop:
+        - /usr/bin/caddy
+        - /etc/caddy/Caddyfile
+      register: caddy_prepare_before
 
     - name: Run the role with a module that cannot be built
       block:
@@ -54,42 +57,148 @@
         - name: Verify the failure came from the build
           ansible.builtin.assert:
             that:
-              - ansible_failed_task.name == 'Build Caddy with extra modules'
-
-    - name: Collect packages after the failing build
-      ansible.builtin.package_facts:
-
-    - name: Collect services after the failing build
-      ansible.builtin.service_facts:
-
-    - name: Read the Caddy binary after the failing build
-      ansible.builtin.stat:
-        path: /usr/bin/caddy
-        checksum_algorithm: sha256
-      register: caddy_prepare_binary_after
-
-    - name: Check for a build stamp after the failing build
-      ansible.builtin.stat:
-        path: /usr/local/src/caddy/build.stamp
-      register: caddy_prepare_stamp
+              - ansible_failed_result.msg is search('^Build Caddy with extra modules failed\.$')
 
     - name: Verify the failing build left packaged Caddy serving
-      ansible.builtin.assert:
-        that:
-          - "'caddy' in ansible_facts.packages"
-          - caddy_prepare_binary_after.stat.checksum == caddy_prepare_binary_before.stat.checksum
-          - ansible_facts.services['caddy.service'].state == 'running'
-          - not caddy_prepare_stamp.stat.exists
+      ansible.builtin.include_tasks: tasks/packaged-caddy-intact.yml
 
     - name: Record a stamp that matches the converge build
       ansible.builtin.copy:
         dest: /usr/local/src/caddy/build.stamp
-        content: >-
+        content: &caddy_prepare_stamp >-
           caddy=v2.11.4
           go=1.26.7
           go_arch={{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts.architecture] }}
           xcaddy=v0.4.7
           modules=github.com/pberkel/caddy-storage-redis
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Run the role with a configuration the built binary rejects
+      block:
+        - name: Include the role with an invalid global option
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../.."  # noqa: role-name[path]
+          vars:
+            caddy_install_method: xcaddy
+            caddy_version: v2.11.4
+            caddy_go_version: "1.26.7"
+            caddy_xcaddy_version: v0.4.7
+            caddy_extra_modules:
+              - github.com/pberkel/caddy-storage-redis
+            caddy_global_extra: not_a_caddy_global_option
+
+        - name: Fail when the invalid configuration was accepted
+          ansible.builtin.fail:
+            msg: The role finished although its configuration is invalid.
+      rescue:
+        - name: Verify the failure came from validating with the built binary
+          ansible.builtin.assert:
+            that:
+              - >-
+                ansible_failed_result.msg
+                is search('^Validate the configuration with the built binary failed\.$')
+
+    - name: Verify the rejected configuration left packaged Caddy serving
+      ansible.builtin.include_tasks: tasks/packaged-caddy-intact.yml
+      vars:
+        caddy_prepare_expect_stamp: true
+
+    - name: Make the copy of the built binary fail after the package is removed
+      ansible.builtin.copy:
+        dest: /etc/dpkg/dpkg.cfg.d/zz-molecule-copy-failure
+        content: |
+          post-invoke=rm -f /usr/local/src/caddy/caddy-staging
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Run the role while the copy fails
+      block:
+        - name: Include the role with a valid build
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../.."  # noqa: role-name[path]
+          vars:
+            caddy_install_method: xcaddy
+            caddy_version: v2.11.4
+            caddy_go_version: "1.26.7"
+            caddy_xcaddy_version: v0.4.7
+            caddy_extra_modules:
+              - github.com/pberkel/caddy-storage-redis
+
+        - name: Fail when the copy did not fail
+          ansible.builtin.fail:
+            msg: The role finished although its binary could not be copied.
+      rescue:
+        - name: Verify the copy failed and the previous Caddy was restored
+          ansible.builtin.assert:
+            that:
+              - >-
+                ansible_failed_result.msg
+                is search('^Install built Caddy binary failed; the previous Caddy was restored\.$')
+      always:
+        - name: Let the copy succeed again
+          ansible.builtin.file:
+            path: /etc/dpkg/dpkg.cfg.d/zz-molecule-copy-failure
+            state: absent
+
+    - name: Read the package state after the rollback
+      ansible.builtin.command:
+        argv:
+          - dpkg-query
+          - --show
+          - --showformat=${db:Status-Status}
+          - caddy
+      changed_when: false
+      register: caddy_prepare_package
+
+    - name: Read the restored files
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        checksum_algorithm: sha256
+      loop:
+        - /usr/bin/caddy
+        - /etc/caddy/Caddyfile
+        - /etc/systemd/system/caddy.service
+        - /usr/local/src/caddy/build.stamp
+        - /usr/local/src/caddy/rollback
+      register: caddy_prepare_restored
+
+    - name: Collect services after the rollback
+      ansible.builtin.service_facts:
+
+    - name: Verify the rollback restored the packaged Caddy
+      ansible.builtin.assert:
+        that:
+          - caddy_prepare_package.stdout == 'config-files'
+          - caddy_prepare_restored.results[0].stat.checksum == caddy_prepare_before.results[0].stat.checksum
+          - caddy_prepare_restored.results[1].stat.checksum == caddy_prepare_before.results[1].stat.checksum
+          - caddy_prepare_restored.results[2].stat.isreg | default(false)
+          - not caddy_prepare_restored.results[3].stat.exists
+          - not caddy_prepare_restored.results[4].stat.exists
+          - ansible_facts.services['caddy.service'].state == 'running'
+
+    - name: Remove the unit restored by the rollback
+      ansible.builtin.file:
+        path: /etc/systemd/system/caddy.service
+        state: absent
+
+    - name: Reinstall packaged Caddy for the migration
+      ansible.builtin.apt:
+        name: caddy
+        state: present
+
+    - name: Start the reinstalled Caddy
+      ansible.builtin.systemd:
+        name: caddy
+        state: started
+        daemon_reload: true
+
+    - name: Record a stamp that matches the converge build again
+      ansible.builtin.copy:
+        dest: /usr/local/src/caddy/build.stamp
+        content: *caddy_prepare_stamp
         owner: root
         group: root
         mode: "0644"

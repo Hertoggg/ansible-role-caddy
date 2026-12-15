@@ -278,6 +278,14 @@
           register: caddy_staged_version
           changed_when: false
 
+        - name: Read the build information of the built binary
+          ansible.builtin.command:
+            argv:
+              - "{{ caddy_build_dir }}/caddy-staging"
+              - build-info
+          register: caddy_staged_build_info
+          changed_when: false
+
         - name: Read the modules of the built binary
           ansible.builtin.command:
             argv:
@@ -291,22 +299,143 @@
           ansible.builtin.assert:
             that:
               - caddy_version | default('', true) in ['', 'latest']
-                or caddy_staged_version.stdout is search('^' ~ (caddy_version | regex_escape) ~ '(\\s|$)')
-              - caddy_staged_module_paths | reject('in', caddy_staged_modules.stdout) | list | length == 0
+                or caddy_staged_version.stdout is search('^' ~ (caddy_version | regex_escape) ~ '(\s|$)')
+              - caddy_staged_missing_modules | length == 0
             fail_msg: >-
               The built binary reports {{ caddy_staged_version.stdout | trim }} and lacks
-              {{ caddy_staged_module_paths | reject('in', caddy_staged_modules.stdout) | join(', ') or 'no module' }};
+              {{ caddy_staged_missing_modules | join(', ') or 'no module' }};
               the installed Caddy was left in place.
             quiet: true
           vars:
             caddy_staged_module_paths: >-
               {{ caddy_extra_modules | map('regex_replace', '[@=].*$', '') | map('trim') | list }}
+            caddy_staged_known_paths: >-
+              {{ caddy_staged_build_info.stdout | regex_findall('^dep\s+(\S+)', multiline=True)
+                 + caddy_staged_modules.stdout | regex_findall('^\S+\s+(\S+)\s*$', multiline=True) }}
+            caddy_staged_missing_modules: >-
+              {{ caddy_staged_module_paths | reject('in', caddy_staged_known_paths) | list }}
 
-        - name: Remove packaged Caddy before installing the built binary
-          ansible.builtin.apt:
-            name: caddy
+        - name: Read the current Caddyfile
+          ansible.builtin.stat:
+            path: "{{ caddy_caddyfile }}"
+            get_checksum: false
+            get_mime: false
+          register: caddy_current_caddyfile
+
+        - name: Validate the configuration with the built binary
+          ansible.builtin.template:
+            src: "{{ caddy_caddyfile_template }}"
+            dest: "{{ caddy_build_dir }}/Caddyfile-staging"
+            owner: root
+            group: root
+            mode: "0600"
+            validate: "{{ (caddy_build_dir ~ '/caddy-staging') | quote }} validate --config %s --adapter caddyfile"
+          changed_when: false
+          when: caddy_caddyfile_template | length > 0
+
+        - name: Validate the existing configuration with the built binary
+          ansible.builtin.command:
+            argv:
+              - "{{ caddy_build_dir }}/caddy-staging"
+              - validate
+              - --config
+              - "{{ caddy_caddyfile }}"
+              - --adapter
+              - caddyfile
+          changed_when: false
+          when:
+            - caddy_caddyfile_template | length == 0
+            - caddy_current_caddyfile.stat.exists
+
+        - name: Read the unit file of the current Caddy
+          ansible.builtin.command:
+            argv:
+              - systemctl
+              - show
+              - --property=FragmentPath
+              - --value
+              - caddy.service
+          register: caddy_current_unit_path
+          changed_when: false
+
+        - name: Read the state of the current Caddy
+          ansible.builtin.command:
+            argv:
+              - systemctl
+              - show
+              - --property=ActiveState
+              - --value
+              - caddy.service
+          register: caddy_current_unit_state
+          changed_when: false
+
+        - name: Describe what a rollback restores
+          ansible.builtin.set_fact:
+            caddy_rollback_dir: "{{ caddy_build_dir }}/rollback"
+            caddy_rollback_start: "{{ caddy_current_unit_state.stdout | trim == 'active' }}"
+            caddy_rollback_files:
+              - name: caddy
+                path: /usr/bin/caddy
+                source: /usr/bin/caddy
+              - name: caddy.service
+                path: /etc/systemd/system/caddy.service
+                source: "{{ caddy_current_unit_path.stdout | trim or '/etc/systemd/system/caddy.service' }}"
+              - name: override.conf
+                path: /etc/systemd/system/caddy.service.d/override.conf
+                source: /etc/systemd/system/caddy.service.d/override.conf
+              - name: Caddyfile
+                path: "{{ caddy_caddyfile }}"
+                source: "{{ caddy_caddyfile }}"
+
+        - name: Remove an earlier rollback copy
+          ansible.builtin.file:
+            path: "{{ caddy_rollback_dir }}"
             state: absent
-            lock_timeout: "{{ caddy_apt_lock_timeout }}"
+
+        - name: Create the rollback directory
+          ansible.builtin.file:
+            path: "{{ caddy_rollback_dir }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
+
+        - name: Read the files a rollback restores
+          ansible.builtin.stat:
+            path: "{{ item.source }}"
+            follow: true
+            get_checksum: false
+            get_mime: false
+          loop: "{{ caddy_rollback_files }}"
+          loop_control:
+            label: "{{ item.name }}"
+          register: caddy_rollback_sources
+
+        - name: Keep a copy of the files a rollback restores
+          ansible.builtin.copy:
+            src: "{{ item.item.source }}"
+            dest: "{{ caddy_rollback_dir }}/{{ item.item.name }}"
+            remote_src: true
+            owner: root
+            group: root
+            mode: "0600"
+          loop: >-
+            {{ caddy_rollback_sources.results
+               | selectattr('stat.isreg', 'defined') | selectattr('stat.isreg') | list }}
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        - name: Arm the rollback
+          ansible.builtin.set_fact:
+            caddy_binary_swapped: true
+
+        - name: Remove packaged Caddy, keeping its configuration files
+          ansible.builtin.command:
+            argv:
+              - dpkg
+              - --remove
+              - caddy
+          changed_when: true
           when: caddy_package_installed | bool
 
         - name: Install built Caddy binary
@@ -338,6 +467,11 @@
         - name: Remove staged Caddy binary
           ansible.builtin.file:
             path: "{{ caddy_build_dir }}/caddy-staging"
+            state: absent
+
+        - name: Remove the staged configuration
+          ansible.builtin.file:
+            path: "{{ caddy_build_dir }}/Caddyfile-staging"
             state: absent
 
     - name: Ensure caddy group exists (xcaddy does not create it)

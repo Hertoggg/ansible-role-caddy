@@ -33,11 +33,17 @@
       changed_when: false
       register: caddy_verify_go
 
+    - name: Read the Caddyfile after the migration
+      ansible.builtin.stat:
+        path: /etc/caddy/Caddyfile
+      register: caddy_verify_caddyfile
+
     - name: Verify the built binary matches what was requested
       ansible.builtin.assert:
         that:
           - ansible_facts.services['caddy.service'].state == 'running'
           - "'caddy' not in ansible_facts.packages"
+          - caddy_verify_caddyfile.stat.isreg
           # The pin is the point: an unpinned build follows upstream releases
           # and swaps the binary under a running edge node.
           - "'v2.11.4' in caddy_verify_version.stdout"
