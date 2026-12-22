@@ -1,4 +1,7 @@
 [Service]
+# Admin API socket directory, for the caddy user only.
+RuntimeDirectory=caddy
+RuntimeDirectoryMode=0700
 {% if caddy_install_method == 'apt' and caddy_systemd_env and caddy_systemd_hide_environ %}
 # The packaged unit runs Caddy with --environ, which prints every variable in
 # the environment file into the journal at every start — and caddy_systemd_env

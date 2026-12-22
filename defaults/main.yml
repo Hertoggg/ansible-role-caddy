@@ -8,17 +8,15 @@
 caddy_install_method: apt
 
 # Only used when caddy_install_method: xcaddy
-# List of module import paths, e.g.:
-#   - github.com/caddy-dns/cloudflare
-#   - github.com/caddyserver/cache-handler
+# Module import paths, each pinned to an exact version (or a local
+# replacement, module=/path), e.g.:
+#   - github.com/caddy-dns/cloudflare@v0.2.4
+#   - github.com/caddyserver/cache-handler@v0.17.0
 caddy_extra_modules: []
 
 # Caddy version to build, as an xcaddy version argument (a git tag on
-# caddyserver/caddy), e.g. "v2.10.2". Empty means "whatever xcaddy resolves as
-# latest at build time" — fine for a lab, but pin it for anything that serves
-# traffic: an unpinned build silently moves Caddy forward the moment upstream
-# tags a release, and the new binary is installed and restarted by whatever
-# deploy happens to run next.
+# caddyserver/caddy), e.g. "v2.10.2". Required on the xcaddy path and must be
+# an exact version: the build runs as root, so preflight refuses "" and "latest".
 #
 # Changing this value (or caddy_extra_modules / caddy_go_version) is what
 # triggers a rebuild — see caddy_build_dir below.
@@ -29,9 +27,8 @@ caddy_version: ""
 # Bumping this replaces an already-installed toolchain.
 caddy_go_version: "1.26.8"
 
-# Optional checksum for the Go tarball, in ansible.builtin.get_url format
-# ("sha256:<hex>"). Empty skips verification. The published value lives at
-# https://go.dev/dl/ next to the tarball.
+# Checksum for the Go tarball ("sha256:<hex>", from https://go.dev/dl/). Empty
+# uses the digest in vars/main.yml; another Go version must set it.
 caddy_go_checksum: ""
 
 # ansible_facts.architecture -> Go release architecture. Extend for a platform
@@ -40,9 +37,8 @@ caddy_go_arch_map:
   x86_64: amd64
   aarch64: arm64
 
-# xcaddy version to install as the build tool itself. "latest" tracks
-# upstream; pin to a tag (e.g. "v0.4.4") for a fully reproducible build.
-caddy_xcaddy_version: latest
+# xcaddy version used as the build tool. Exact version only.
+caddy_xcaddy_version: v0.4.7
 
 # Role-owned scratch directory for the xcaddy build: holds the staged binary
 # before it is installed over the live one, plus build.stamp — the record of
@@ -96,6 +92,11 @@ caddy_access_log_journal: false
 
 caddy_user: caddy
 caddy_group: caddy
+
+# Address of Caddy's unauthenticated admin API. Caddy's default, TCP
+# localhost:2019, is open to every local user; this socket only to caddy.
+# "" leaves it to Caddy's default; "off" is refused (reloads use the API).
+caddy_admin_listen: unix//run/caddy/admin.sock
 
 # ----------------------------------------------------------------------------
 # Caddyfile template
@@ -162,7 +163,8 @@ caddy_acme_email: ""
 # caddy_install_method: xcaddy + caddy_extra_modules, and any API token
 # supplied through caddy_systemd_env. Example (Cloudflare):
 #   caddy_install_method: xcaddy
-#   caddy_extra_modules: [github.com/caddy-dns/cloudflare]
+#   caddy_version: v2.11.4
+#   caddy_extra_modules: [github.com/caddy-dns/cloudflare@v0.2.4]
 #   caddy_systemd_env: { CF_API_TOKEN: "{{ vault_cf_token }}" }
 #   caddy_acme_dns: "cloudflare {env.CF_API_TOKEN}"
 caddy_acme_dns: ""
@@ -178,7 +180,8 @@ caddy_acme_dns: ""
 # matching storage module compiled in via caddy_install_method: xcaddy.
 #
 #   caddy_install_method: xcaddy
-#   caddy_extra_modules: [github.com/pberkel/caddy-storage-redis]
+#   caddy_version: v2.11.4
+#   caddy_extra_modules: [github.com/pberkel/caddy-storage-redis@v1.8.1]
 #   caddy_global_extra: |
 #     storage redis {
 #         address 10.0.0.5:6379

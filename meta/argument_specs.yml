@@ -57,6 +57,11 @@ argument_specs:
         type: str
       caddy_group:
         type: str
+      caddy_admin_listen:
+        type: str
+        description: >-
+          Address of the admin API; empty leaves the admin option out of the
+          Caddyfile. Defaults to a unix socket only the caddy user can reach.
       caddy_caddyfile_template:
         type: str
       caddy_systemd_env:

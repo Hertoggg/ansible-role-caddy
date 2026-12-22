@@ -224,3 +224,41 @@
         that:
           - caddy_verify_metrics.status == 200
           - "'caddy_http_requests_total' in caddy_verify_metrics.content"
+
+    - name: Verify nothing listens on Caddy's default admin port
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 2019
+        state: stopped
+        timeout: 1
+
+    - name: Read the admin socket directory
+      ansible.builtin.stat:
+        path: /run/caddy
+      register: caddy_verify_admin_dir
+
+    - name: Verify only the caddy user can enter the admin socket directory
+      ansible.builtin.assert:
+        that:
+          - caddy_verify_admin_dir.stat.isdir
+          - caddy_verify_admin_dir.stat.pw_name == 'caddy'
+          - caddy_verify_admin_dir.stat.mode == '0700'
+
+    - name: Reload Caddy through the admin socket
+      ansible.builtin.systemd:
+        name: caddy
+        state: reloaded
+
+    - name: Ask the admin API for its configuration as an unrelated user  # noqa: command-instead-of-module
+      ansible.builtin.command:
+        argv: [setpriv, --reuid=nobody, --regid=nogroup, --clear-groups, --,
+               curl, -sS, -o, /dev/null, --max-time, "5",
+               --unix-socket, /run/caddy/admin.sock, http://localhost/config/]
+      changed_when: false
+      failed_when: false
+      register: caddy_verify_admin_unprivileged
+
+    - name: Verify an unrelated user cannot reach the admin API
+      ansible.builtin.assert:
+        that:
+          - caddy_verify_admin_unprivileged.rc != 0
