@@ -49,6 +49,47 @@
       directory, because it is recursively removed after every build attempt.
   when: caddy_install_method == 'xcaddy'
 
+# The build and the built binary run as root, so a floating version would let
+# the next upstream release run code as root.
+- name: Verify every xcaddy build input is pinned to an exact version
+  ansible.builtin.assert:
+    that:
+      - caddy_version | string is match('^(?:' ~ caddy_exact_version_pattern ~ ')$')
+      - caddy_xcaddy_version | string is match('^(?:' ~ caddy_exact_version_pattern ~ ')$')
+      - caddy_unpinned_modules | length == 0
+    fail_msg: >-
+      caddy_version ('{{ caddy_version }}') and caddy_xcaddy_version
+      ('{{ caddy_xcaddy_version }}') must be exact versions such as v2.11.4, and
+      every entry in caddy_extra_modules must name one (module@v1.2.3) or a local
+      replacement (module=/path).
+      {{ ('Unpinned modules: ' ~ caddy_unpinned_modules | join(', ') ~ '.') if caddy_unpinned_modules else '' }}
+  vars:
+    caddy_unpinned_modules: >-
+      {{ caddy_extra_modules | map('string') | reject('match', caddy_module_pattern) | list }}
+  when: caddy_install_method == 'xcaddy'
+
+# The tarball is unpacked into /usr/local and run as root.
+- name: Verify the Go download has a checksum to be checked against
+  ansible.builtin.assert:
+    that:
+      - caddy_go_effective_checksum is match('^(sha256:[0-9a-fA-F]{64}|sha512:[0-9a-fA-F]{128})$')
+    fail_msg: >-
+      The role ships no checksum for Go {{ caddy_go_version }} on
+      {{ ansible_facts.architecture }}, and caddy_go_checksum
+      {{ 'is not a sha256:<hex> or sha512:<hex> digest' if caddy_go_checksum else 'is empty' }}.
+      Set it to the digest published next to the tarball at https://go.dev/dl/.
+  when: caddy_install_method == 'xcaddy'
+
+# The reload handler goes through the admin API.
+- name: Verify the admin API stays available for reloads
+  ansible.builtin.assert:
+    that:
+      - caddy_admin_listen | trim != 'off'
+    fail_msg: >-
+      caddy_admin_listen cannot be 'off': the role reloads Caddy through its
+      admin API. Keep the default unix socket, which only the caddy user can
+      reach.
+
 # Both readers of the environment file have a limit the role cannot quote its
 # way around. Caddy's --envfile parser cuts a value at the first '#' whether or
 # not it is quoted, and single quotes — the one form systemd and Caddy read

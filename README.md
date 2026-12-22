@@ -50,15 +50,16 @@ ones:
 | `caddy_apt_package_state` | `present` | `latest` to let a run upgrade the packaged Caddy |
 | `caddy_apt_package_version` | `""` | Exact Debian package version; empty retains the package-state policy |
 | `caddy_apt_repo_url` | cloudsmith | Base URL of Caddy's apt repository |
-| `caddy_extra_modules` | `[]` | Module import paths, only used with `xcaddy` |
-| `caddy_version` | `""` | Caddy git tag to build. Empty builds whatever is latest — pin it for anything serving traffic |
+| `caddy_extra_modules` | `[]` | Module import paths, only used with `xcaddy`; each pinned (`module@v1.2.3`) or replaced by a local checkout (`module=/path`) |
+| `caddy_version` | `""` | Caddy git tag to build; required with `xcaddy`, and an exact version |
 | `caddy_go_version` | `"1.26.8"` | Go toolchain for `xcaddy` builds. Bumping it replaces an installed toolchain |
-| `caddy_go_checksum` | `""` | Optional `sha256:…` for the Go tarball |
+| `caddy_go_checksum` | `""` | `sha256:…` for the Go tarball. Empty uses the digest the role ships for `caddy_go_version`; required for any other Go version |
 | `caddy_go_arch_map` | amd64/arm64 | `ansible_facts.architecture` → Go release architecture |
-| `caddy_xcaddy_version` | `latest` | xcaddy version used as the build tool |
+| `caddy_xcaddy_version` | `v0.4.7` | xcaddy version used as the build tool; an exact version |
 | `caddy_build_dir` | `/usr/local/src/caddy` | Staging binary + `build.stamp` for the rebuild decision |
-| `caddy_build_workspace` | `<caddy_build_dir>/workspace` | Disposable Go caches and build files; removed after every build attempt. Both paths must be absolute without `.` or `..`, resolve to themselves on the host (no symlinks), and the workspace must lie inside the build directory |
+| `caddy_build_workspace` | `<caddy_build_dir>/workspace` | Disposable Go caches and build files; removed after every build attempt. Both paths must be absolute without `.` or `..`, resolve to themselves on the host (no symlinks), and the workspace must lie inside the build directory. The build directory and every directory above it must be owned by root and writable by nobody else |
 | `caddy_xcaddy_env` | `{}` | Extra env for the `xcaddy` build (e.g. `GOPRIVATE` for private modules) |
+| `caddy_admin_listen` | `unix//run/caddy/admin.sock` | Caddy's admin API. A unix socket only the `caddy` user can reach, instead of Caddy's default TCP `localhost:2019`; `""` leaves it to Caddy's default or `caddy_global_extra` |
 | `caddy_caddyfile_template` | `Caddyfile.j2` | Template to render. `""` skips deployment (caller manages the Caddyfile) |
 | `caddy_sites` | `[]` | List of reverse-proxy sites (see below) |
 | `caddy_snippets` | `{}` | Named reusable Caddy snippets (see below) |
@@ -149,7 +150,12 @@ caddy_sites:
   upstream with Caddy's `header` hash policy. Rules are evaluated in declaration
   order; unmatched paths use `fallback_policy`. The role removes any incoming
   header before deriving the key and removes it again before proxying, so it is
-  neither client-controlled nor an application interface. Caddy's directive
+  neither client-controlled nor an application interface. That covers request
+  headers only: HTTP request trailers are a separate field set that Caddy
+  forwards to the upstream as they arrived, and no Caddyfile directive removes
+  them. A client can therefore deliver a trailer with the same name, too late
+  to influence upstream selection; upstreams must not treat that name in a
+  trailer as coming from the proxy. Caddy's directive
   sorting would otherwise move the unconditional removal around the matched
   setters, so the role wraps only that header sequence in `route`. The proxy
   remains top-level so `respond` and other access directives retain Caddy's
@@ -241,21 +247,39 @@ and the build only re-runs when the request no longer matches it:
 
 ```yaml
 caddy_install_method: xcaddy
-caddy_version: v2.11.4                     # pin it
-caddy_go_version: "1.26.7"
+caddy_version: v2.11.4
+caddy_go_version: "1.26.8"
 caddy_xcaddy_version: v0.4.7
 caddy_extra_modules:
   - github.com/pberkel/caddy-storage-redis@v1.8.1
 ```
 
 Editing any of those pins triggers exactly one rebuild; running the playbook
-again does not. Leaving `caddy_version` empty means "whatever xcaddy resolves as
-latest **at build time**", which is fine for a lab and a bad idea for an edge
-node: the next unrelated deploy that happens to rebuild will move Caddy forward
-and restart the service to install it.
+again does not.
+
+The pins are required. xcaddy, the Go toolchain and the built binary all run as
+root while the role builds and checks it, so preflight refuses an empty
+`caddy_version`, `latest`, a branch name and a module without a version: each
+would let whoever publishes the next upstream release run code as root on the
+next rebuild. An exact version is a semantic version tag such as `v2.11.4` or a
+Go pseudo-version; a module replaced by a local checkout (`module=/path`) needs
+none. The Go module checksum database keeps a published version from changing
+afterwards.
+
+The Go tarball is unpacked into `/usr/local` as root, so it is always checked
+against a SHA-256 digest. The role ships the published digests for its default
+`caddy_go_version` (`vars/main.yml`); pinning another Go version requires
+`caddy_go_checksum`, copied from the list at <https://go.dev/dl/>.
 
 Bumping `caddy_go_version` replaces an installed toolchain rather than being
 ignored, so the pin is real on hosts that already have Go.
+
+The build directory is where root builds and runs the new binary, so it and
+every directory above it must be owned by root and writable by nobody else.
+Anyone who could rename an entry in one of them could swap the build directory
+for their own between two tasks. The default `/usr/local/src/caddy` meets this
+on Debian; a path below a home directory or `/tmp` does not, and the run fails
+before building.
 
 An installed Caddy package counts as a reason to build, whatever the stamp says:
 it is how a host migrating from the `apt` path arrives, and it is also how a
@@ -292,6 +316,18 @@ they land in are not world-readable:
 | `caddy.service.d/override.conf` | `root:caddy` | `0640` |
 | `{{ caddy_data_dir }}` (certs, ACME keys) | `caddy:caddy` | `0750` |
 | `<host>.access.log` | `caddy:caddy` | `0600` |
+| `/run/caddy` (admin API socket) | `caddy:caddy` | `0700` |
+
+Caddy's admin API reads and replaces the running configuration without any
+authentication. On Caddy's default address, TCP `localhost:2019`, every local
+user can reach it and make Caddy serve whatever the `caddy` user can read,
+including the files above. The role moves it to `caddy_admin_listen`, a unix
+socket in `/run/caddy`, which the drop-in has systemd create at each start for
+the service user alone. `systemctl reload caddy` reads the address from the
+Caddyfile, so reloads keep working. The first run after upgrading to this
+version restarts Caddy rather than reloading it, because the drop-in changes;
+run it with the `install` tag included, since a `config`-only run would point
+the Caddyfile at a socket directory that does not exist yet.
 
 Neither install path prints those variables into the journal. The unit this role
 installs on the `xcaddy` path runs Caddy without `--environ`; on the `apt` path
@@ -328,8 +364,8 @@ afterwards.
 - `install` — repo/binary, user, directories, systemd unit + drop-in, service
 - `config` — render and (validated) deploy the Caddyfile, reload on change
 
-Preflight assertions (install method, modules present for an `xcaddy` build,
-mapped architecture) carry both tags, so neither entry point can run against an
+Preflight assertions (install method, modules present and pinned for an
+`xcaddy` build, a Go checksum, mapped architecture) carry both tags, so neither entry point can run against an
 unusable combination of inputs.
 
 ## Example: minimal reverse proxy
@@ -372,8 +408,9 @@ that can reach the bind address.
   become: true
   vars:
     caddy_install_method: xcaddy
+    caddy_version: v2.11.4
     caddy_extra_modules:
-      - github.com/caddy-dns/cloudflare
+      - github.com/caddy-dns/cloudflare@v0.2.4
     caddy_sites:
       - host: "app.example.com"
         upstream: "127.0.0.1:8080"
@@ -397,8 +434,9 @@ through the systemd environment:
   become: true
   vars:
     caddy_install_method: xcaddy
+    caddy_version: v2.11.4
     caddy_extra_modules:
-      - github.com/caddy-dns/cloudflare      # swap for your provider
+      - github.com/caddy-dns/cloudflare@v0.2.4  # swap for your provider
     caddy_systemd_env:
       CF_API_TOKEN: "{{ vault_cf_token }}"    # keep in ansible-vault
     caddy_acme_email: "admin@example.com"
@@ -415,6 +453,7 @@ environment at runtime, never written into the Caddyfile:
 
 ```caddy
 {
+    admin unix//run/caddy/admin.sock
     email admin@example.com
     acme_dns cloudflare {env.CF_API_TOKEN}
 }

@@ -94,6 +94,7 @@
             name: "{{ playbook_dir }}/../.."  # noqa: role-name[path]
           vars:
             caddy_install_method: xcaddy
+            caddy_version: v2.11.4
             caddy_extra_modules:
               - github.com/pberkel/caddy-storage-redis@v1.8.1
             caddy_build_workspace: /usr/local/src/caddy/linked-workspace
@@ -113,6 +114,80 @@
           ansible.builtin.file:
             path: /usr/local/src/caddy/linked-workspace
             state: absent
+
+    - name: Run the role with a build directory below a world-writable directory
+      block:
+        - name: Include the role with a build directory in /var/tmp
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../.."  # noqa: role-name[path]
+          vars:
+            caddy_install_method: xcaddy
+            caddy_version: v2.11.4
+            caddy_extra_modules:
+              - github.com/pberkel/caddy-storage-redis@v1.8.1
+            caddy_build_dir: /var/tmp/caddy-build
+
+        - name: Fail when the untrusted build directory was accepted
+          ansible.builtin.fail:
+            msg: The role accepted a build directory below a world-writable directory.
+      rescue:
+        - name: Verify the ownership check refused the build directory
+          ansible.builtin.assert:
+            that:
+              - >-
+                ansible_failed_result.msg
+                is search('^Verify only root can change the path to the build directory failed\.$')
+
+    - name: Read the untrusted build directory
+      ansible.builtin.stat:
+        path: /var/tmp/caddy-build
+      register: caddy_prepare_untrusted_build_dir
+
+    - name: Verify the refused build directory was never created
+      ansible.builtin.assert:
+        that:
+          - not caddy_prepare_untrusted_build_dir.stat.exists
+
+    - name: Run the role with inputs that are not pinned
+      block:
+        - name: Include the role with an unpinned module
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../.."  # noqa: role-name[path]
+          vars:
+            caddy_install_method: xcaddy
+            caddy_version: v2.11.4
+            caddy_extra_modules:
+              - github.com/pberkel/caddy-storage-redis
+
+        - name: Fail when the unpinned module was accepted
+          ansible.builtin.fail:
+            msg: The role accepted a module without a version.
+      rescue:
+        - name: Verify preflight refused the unpinned module
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name == 'Verify every xcaddy build input is pinned to an exact version'
+
+    - name: Run the role with a Go version it has no checksum for
+      block:
+        - name: Include the role with an unknown Go version and no checksum
+          ansible.builtin.include_role:
+            name: "{{ playbook_dir }}/../.."  # noqa: role-name[path]
+          vars:
+            caddy_install_method: xcaddy
+            caddy_version: v2.11.4
+            caddy_go_version: "1.26.0"
+            caddy_extra_modules:
+              - github.com/pberkel/caddy-storage-redis@v1.8.1
+
+        - name: Fail when the unverifiable Go download was accepted
+          ansible.builtin.fail:
+            msg: The role accepted a Go version it cannot verify.
+      rescue:
+        - name: Verify preflight refused the Go version without a checksum
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name == 'Verify the Go download has a checksum to be checked against'
 
     - name: Read the directory a misplaced workspace would delete
       ansible.builtin.stat:
@@ -135,7 +210,7 @@
             caddy_xcaddy_version: v0.4.7
             caddy_extra_modules:
               - github.com/pberkel/caddy-storage-redis@v1.8.1
-              - example.invalid/caddy-module-that-does-not-exist
+              - example.invalid/caddy-module-that-does-not-exist@v1.0.0
 
         - name: Fail when the unbuildable module was accepted
           ansible.builtin.fail:

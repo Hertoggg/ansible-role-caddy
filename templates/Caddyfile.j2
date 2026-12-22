@@ -1,4 +1,8 @@
 {
+{# default(''): setup-jjstreams' tests render this template without role defaults #}
+{% if caddy_admin_listen | default('') %}
+    admin {{ caddy_admin_listen }}
+{% endif %}
 {% if caddy_access_log_journal | bool %}
     log default {
         output stderr

@@ -1,0 +1,24 @@
+---
+# Published digests (https://go.dev/dl/) for caddy_go_version; bump together.
+# 1.27.5 is what setup-jjstreams pins for the lb nodes.
+caddy_go_known_checksums:
+  "1.27.5":
+    amd64: sha256:174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+    arm64: sha256:6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+  "1.26.8":
+    amd64: sha256:d0f743b33e8d8945e6b1f432edd15785c70507121d6e2a723b21285eddf8b57b
+    arm64: sha256:211ffced9dcb9633a55eac6364816ec0ddd951389a740e88fa8b3337971bdda0
+
+# The digest the Go download is checked against.
+caddy_go_effective_checksum: >-
+  {{ caddy_go_checksum
+     or caddy_go_known_checksums.get(caddy_go_version | string, {})
+        .get(caddy_go_arch_map.get(ansible_facts.architecture, ''), '') }}
+
+# An exact version: a semver tag or Go pseudo-version.
+caddy_exact_version_pattern: 'v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+incompatible)?'
+
+# path@version, path=/local/dir or path=other@version.
+caddy_module_pin: "@(?:{{ caddy_exact_version_pattern }})"
+caddy_module_replacement: '=(\.{0,2}/\S+|[^@=\s]+{{ caddy_module_pin }})'
+caddy_module_pattern: '^[^@=\s]+({{ caddy_module_pin }}|({{ caddy_module_pin }})?{{ caddy_module_replacement }})$'

@@ -158,6 +158,46 @@
           build directory, because the workspace is removed recursively.
         quiet: true
 
+    # The check above only holds while it runs: whoever can write to a parent
+    # could swap the build directory before root runs caddy-staging from it.
+    - name: Read the ownership of the build directory and every directory above it
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: false
+        get_attributes: false
+        get_checksum: false
+        get_mime: false
+      loop: >-
+        {%- set lineage = namespace(path='', paths=['/']) -%}
+        {%- for part in caddy_build_dir.split('/') if part -%}
+        {%- set lineage.path = lineage.path ~ '/' ~ part -%}
+        {%- set lineage.paths = lineage.paths + [lineage.path] -%}
+        {%- endfor -%}
+        {{ lineage.paths }}
+      register: caddy_build_lineage
+
+    - name: Verify only root can change the path to the build directory
+      ansible.builtin.assert:
+        that:
+          - caddy_build_untrusted | length == 0
+        fail_msg: >-
+          {{ caddy_build_untrusted | join(', ') }} on the path to caddy_build_dir is
+          not a directory owned by root and writable by nobody else. Whoever can
+          change it can swap the build directory for their own while the role
+          builds in it, and have root run the binary they put there. Choose a
+          build directory below directories only root can write to.
+        quiet: true
+      vars:
+        caddy_build_untrusted: >-
+          {%- set untrusted = [] -%}
+          {%- for result in caddy_build_lineage.results
+                if result.stat.exists
+                and not (result.stat.isdir and result.stat.uid == 0
+                         and not result.stat.wgrp and not result.stat.woth) -%}
+          {%- set _ = untrusted.append(result.item) -%}
+          {%- endfor -%}
+          {{ untrusted }}
+
     - name: Ensure the build directory exists
       ansible.builtin.file:
         path: "{{ caddy_build_dir }}"
@@ -288,7 +328,7 @@
               https://go.dev/dl/go{{ caddy_go_version }}.linux-{{
               caddy_go_arch_map[ansible_facts.architecture] }}.tar.gz
             dest: "{{ caddy_build_workspace }}/go{{ caddy_go_version }}.tar.gz"
-            checksum: "{{ caddy_go_checksum | default(omit, true) }}"
+            checksum: "{{ caddy_go_effective_checksum }}"
             owner: root
             group: root
             mode: "0644"
@@ -386,8 +426,7 @@
         - name: Verify the built binary before replacing the installed one
           ansible.builtin.assert:
             that:
-              - caddy_version | default('', true) in ['', 'latest']
-                or caddy_staged_version.stdout is search('^' ~ (caddy_version | regex_escape) ~ '(\s|$)')
+              - caddy_staged_version.stdout is search('^' ~ (caddy_version | regex_escape) ~ '(\s|$)')
               - caddy_staged_missing_modules | length == 0
             fail_msg: >-
               The built binary reports {{ caddy_staged_version.stdout | trim }} and lacks
